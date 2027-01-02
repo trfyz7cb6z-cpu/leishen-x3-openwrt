@@ -1,0 +1,114 @@
+diff --git a/drivers/net/ethernet/airoha/airoha_eth.c b/drivers/net/ethernet/airoha/airoha_eth.c
+index 6cd996dda..125fa33d9 100644
+--- a/drivers/net/ethernet/airoha/airoha_eth.c
++++ b/drivers/net/ethernet/airoha/airoha_eth.c
+@@ -633,9 +633,10 @@ void airoha_qdma_setup(struct airoha_qdma *qdma, struct airoha_eth *eth,
+ 	qdma->id = id;
+ 	qdma->num_channels = num_channels;
+ 
+-	if (airoha_is(eth, 751627, 7528)) {
++	if (airoha_is(eth, 751627, 7528, 7523)) {
+ 		/* Coalesce up to 16 RX frames or 80 us (4 * 20 us) on RX0/RX1
+-		 * by default.
++		 * by default (EN7523 non-shared path programs per-ring RX
++		 * delay interrupt registers).
+ 		 */
+ 		qdma->rx_coal_frames = 16;
+ 		qdma->rx_coal_ticks = 4;
+diff --git a/drivers/net/ethernet/airoha/airoha_ppe.c b/drivers/net/ethernet/airoha/airoha_ppe.c
+index 89b4611e1..0b484d13f 100644
+--- a/drivers/net/ethernet/airoha/airoha_ppe.c
++++ b/drivers/net/ethernet/airoha/airoha_ppe.c
+@@ -24,6 +24,8 @@
+ #include <net/ipv6.h>
+ #include <net/netlink.h>
+ #include <net/pkt_cls.h>
++
++u32 airoha_ppe_x3off;
+ #include <net/route.h>
+ #include <net/sch_generic.h>
+ #include <uapi/linux/ppp_defs.h>
+@@ -2814,7 +2816,16 @@ airoha_ppe_foe_commit_subflow_entry(struct airoha_ppe *ppe,
+ 	f->type = FLOW_TYPE_L2_SUBFLOW;
+ 	f->hash = sw_idx;
+ 
+-	hwe.ib1 = (hwe.ib1 & mask) | (e->data.ib1 & ~mask);
++	if (e->type == FLOW_TYPE_L2) {
++		/* Bind the prepared L2 bridge entry as-is: the hardware-learned
++		 * slot can carry an unrelated packet type (e.g. IPv4 5T) and
++		 * zero/foreign key fields which must not leak into the bridge
++		 * entry, otherwise the hardware never matches it.
++		 */
++		memcpy(&hwe, &e->data, sizeof(hwe));
++	} else {
++		hwe.ib1 = (hwe.ib1 & mask) | (e->data.ib1 & ~mask);
++	}
+ 
+ 	type = FIELD_GET(AIROHA_FOE_IB1_BIND_PACKET_TYPE, hwe.ib1);
+ 	if (type >= PPE_PKT_TYPE_IPV6_ROUTE_3T) {
+@@ -2845,6 +2856,7 @@ airoha_ppe_foe_commit_subflow_entry(struct airoha_ppe *ppe,
+ 		hwe.bridge.data = e->data.bridge.data;
+ 	else
+ 		hwe.ipv4.data = e->data.bridge.data;
++	pr_info_ratelimited("x3l2dbg: subflow commit sw=%u\n", sw_idx);
+ 	airoha_ppe_foe_commit_entry(ppe, &hwe, sw_idx, rx_wlan);
+ 
+ 	return 0;
+@@ -3479,6 +3491,13 @@ static void airoha_ppe_foe_insert_entry(struct airoha_ppe *ppe,
+ 
+ 	spin_lock_bh(&ppe_lock);
+ 
++	if (airoha_ppe_x3off) {
++		int adj = (int)sw_idx + (s32)airoha_ppe_x3off;
++
++		if (adj >= 0 && adj < airoha_ppe_get_total_num_entries(ppe))
++			sw_idx = adj;
++	}
++
+ 	if (READ_ONCE(ppe->eth->xpon_vlan_updating))
+ 		goto unlock;
+ 	if (airoha_ppe_foe_read_entry_locked(ppe, sw_idx, hwe))
+@@ -3512,7 +3531,21 @@ static void airoha_ppe_foe_insert_entry(struct airoha_ppe *ppe,
+ 			}
+ 		}
+ 
+-		if (e || !airoha_is(ppe->eth, 7552))
++		if (e)
++			goto unlock;
++		if (airoha_is(ppe->eth, 7523)) {
++			/* EN7523: bind L2 bridge flows from the first frame the CPU
++			 * handles (FOE_UNHIT / HIT_UNBIND); the legacy hash path below
++			 * only exists for the 7552 FoE-v1 layout.
++			 */
++			airoha_ppe_foe_set_bridge_addrs(&br, eth_hdr(skb));
++			e = rhashtable_lookup_fast(&ppe->l2_flows, &br,
++						   airoha_l2_flow_table_params);
++			if (e && !airoha_ppe_vlan_prepare(ppe, e, skb, gem, &e->data))
++				airoha_ppe_foe_commit_subflow_entry(ppe, e, sw_idx, rx_wlan);
++			goto unlock;
++		}
++		if (!airoha_is(ppe->eth, 7552))
+ 			goto unlock;
+ 	}
+ 
+diff --git a/drivers/net/ethernet/airoha/airoha_ppe_debugfs.c b/drivers/net/ethernet/airoha/airoha_ppe_debugfs.c
+index 6d1fca376..09cd371b1 100644
+--- a/drivers/net/ethernet/airoha/airoha_ppe_debugfs.c
++++ b/drivers/net/ethernet/airoha/airoha_ppe_debugfs.c
+@@ -9,6 +9,8 @@
+ #include "airoha_eth.h"
+ #include "airoha_regs.h"
+ 
++extern u32 airoha_ppe_x3off;
++
+ static const char *const airoha_ppe_debugfs_type_str[] = {
+ 	[PPE_PKT_TYPE_IPV4_HNAPT] = "IPv4 5T",
+ 	[PPE_PKT_TYPE_IPV4_ROUTE] = "IPv4 3T",
+@@ -599,6 +601,7 @@ int airoha_ppe_debugfs_init(struct airoha_ppe *ppe)
+ 			    &airoha_ppe_debugfs_flows_fops);
+ 	debugfs_create_file("regs", 0444, dir, priv,
+ 			    &airoha_ppe_debugfs_regs_fops);
++	debugfs_create_u32("x3off", 0644, dir, &airoha_ppe_x3off);
+ 	debugfs_create_file("whnat", 0444, dir, priv,
+ 			    &airoha_ppe_debugfs_whnat_fops);
+ 

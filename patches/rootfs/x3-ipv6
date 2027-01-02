@@ -1,0 +1,277 @@
+#!/bin/sh
+# x3-ipv6 - IPv6 模式开关（雷神 X3）
+#   x3-ipv6 status            查看（mode=on|prefer4 rules=N topo=ap|router；空/非法 mode 文件按 on 处理）
+#   x3-ipv6 on                正常 IPv6（默认）：上游 RA/DHCPv6 经桥接直达客户端
+#   x3-ipv6 prefer4           IPv4 优先：丢弃桥接到客户端的 IPv6 RA/RS/DHCPv6，客户端（重连 Wi-Fi 后）
+#                             不再获得 IPv6 → 走 IPv4
+#   x3-ipv6 bridge-ra         仅做 AP 桥接的 RA/DHCPv6/DHCP 去竞争（开机早期调用）
+# 说明：M4 起 EN7523 支持 IPv6_5T 硬件 offload（内核参数 x3_ipv6_offload=1 默认，可用
+#       echo 0 > /sys/module/airoha_eth/parameters/x3_ipv6_offload 关闭，守护会随之停学 IPv6）。
+#       prefer4 用于客户端/上游 IPv6 异常时强制新客户端走 IPv4。
+# AP 桥接去竞争：X3 的 odhcpd 若以 ra=server 运行，会用自己的 ULA/默认路由与上游光猫竞争
+#       RA（ra_flags 带 managed-config）；AP 桥接下 bridge-ra 关闭本机 ra/dhcpv6 并确保
+#       dhcp.lan.ignore=1（本机不提供 LAN DHCP/RA）。路由模式（network.wan/wwan 或 lan
+#       192.168.2.1）下 bridge-ra 不动作，由 x3-mode 管理 RA。
+# 范围：
+#   - AP 桥接：prefer4 的 bridge forward 规则拦截上游转发的 RA/RS/DHCPv6（本机不发 RA 由 bridge-ra 保证）；
+#   - 路由模式：本机 odhcpd 按 ra=server 产生的 RA 不经过 bridge forward 链，因此 prefer4 额外把
+#     本机 lan 的 ra/dhcpv6 临时置 disabled（原值存 /etc/x3-ipv6.ra.save，切回 on 且提交成功后恢复；
+#     任何一步失败都不破坏 mode 一致性并返回非零，RA_SAVE 在恢复成功前不删）；
+#   - X3 自身 IPv6 不受影响；已获得 IPv6 的客户端要重连 Wi-Fi（或等 RA 生命周期到期）才退回 IPv4-only。
+# 持久化：/etc/x3-ipv6.mode（on|prefer4）；开机由 /etc/init.d/x3-ipv6（S34，先于 odhcpd S35）应用；
+#         服务 stop/shutdown 只拆 nft 表，不改动持久化 mode 文件。
+MODE_FILE=/etc/x3-ipv6.mode
+RA_SAVE=/etc/x3-ipv6.ra.save
+TBL=x3ipv6
+
+valid_mode() {
+	case "$1" in on|prefer4) return 0;; *) return 1;; esac
+}
+
+read_mode() {
+	M=$(cat "$MODE_FILE" 2>/dev/null | tr -d ' \t\r\n')
+	valid_mode "$M" || M=on
+	echo "$M"
+}
+
+write_mode() {
+	printf '%s\n' "$1" > "$MODE_FILE.tmp" && mv "$MODE_FILE.tmp" "$MODE_FILE"
+}
+
+is_router() {
+	uci -q get network.wan >/dev/null 2>&1 && return 0
+	uci -q get network.wwan >/dev/null 2>&1 && return 0
+	[ "$(uci -q get network.lan.ipaddr 2>/dev/null)" = "192.168.2.1" ] && return 0
+	return 1
+}
+
+restart_odhcpd_if_running() {
+	[ -x /etc/init.d/odhcpd ] || return 0
+	pidof odhcpd >/dev/null 2>&1 || return 0
+	/etc/init.d/odhcpd restart >/dev/null 2>&1 || true
+	return 0
+}
+
+# AP bridge mode: silence local RA/DHCPv6 and ensure LAN DHCP is disabled (ignore=1).
+ensure_bridge_ra() {
+	if is_router; then return 0; fi
+	cur_ra=$(uci -q get dhcp.lan.ra 2>/dev/null)
+	cur_v6=$(uci -q get dhcp.lan.dhcpv6 2>/dev/null)
+	cur_ign=$(uci -q get dhcp.lan.ignore 2>/dev/null)
+	if [ "$cur_ra" = "relay" ]; then
+		if [ "$cur_v6" = "server" ] || [ "$cur_ign" != "1" ]; then
+			if uci -q set dhcp.lan.dhcpv6='disabled' && uci -q set dhcp.lan.ignore='1' && uci -q commit dhcp; then
+				restart_odhcpd_if_running
+			else
+				uci -q revert dhcp 2>/dev/null
+				logger -t x3-ipv6 "failed to set AP bridge ra/ignore in relay mode; reverted"
+			fi
+		fi
+		return 0
+	fi
+	if [ "$cur_ra" = "disabled" ] && [ "$cur_v6" = "disabled" ] && [ "$cur_ign" = "1" ]; then return 0; fi
+	if uci -q set dhcp.lan.ra='disabled' &&
+	   uci -q set dhcp.lan.dhcpv6='disabled' &&
+	   uci -q set dhcp.lan.ignore='1' &&
+	   uci -q commit dhcp; then
+		restart_odhcpd_if_running
+	else
+		uci -q revert dhcp 2>/dev/null
+		logger -t x3-ipv6 "failed to write AP bridge RA/DHCP-off settings (overlay read-only/full?); reverted staged changes"
+	fi
+	return 0
+}
+
+# Router mode: disable local odhcpd RA/DHCPv6 for prefer4. Saves previous values once,
+# but ALWAYS ensures ra/dhcpv6 are actually disabled (even if RA_SAVE pre-exists).
+router_prefer4_enter() {
+	_new_save=0
+	if [ ! -f "$RA_SAVE" ]; then
+		if ! {
+			printf 'ra=%s\n' "$(uci -q get dhcp.lan.ra 2>/dev/null)"
+			printf 'v6=%s\n' "$(uci -q get dhcp.lan.dhcpv6 2>/dev/null)"
+		} > "$RA_SAVE.tmp" || ! mv "$RA_SAVE.tmp" "$RA_SAVE"; then
+			rm -f "$RA_SAVE.tmp" 2>/dev/null
+			logger -t x3-ipv6 "router prefer4: failed to write $RA_SAVE"
+			return 1
+		fi
+		_new_save=1
+	fi
+	cur_ra=$(uci -q get dhcp.lan.ra 2>/dev/null)
+	cur_v6=$(uci -q get dhcp.lan.dhcpv6 2>/dev/null)
+	if [ "$cur_ra" = "disabled" ] && [ "$cur_v6" = "disabled" ]; then
+		return 0
+	fi
+	if uci -q set dhcp.lan.ra='disabled' && uci -q set dhcp.lan.dhcpv6='disabled' && uci -q commit dhcp; then
+		restart_odhcpd_if_running
+		return 0
+	fi
+	uci -q revert dhcp 2>/dev/null
+	if [ "$_new_save" = 1 ]; then
+		rm -f "$RA_SAVE" 2>/dev/null
+	fi
+	logger -t x3-ipv6 "router prefer4: failed to commit ra/dhcpv6 disabled (reverted staged change)"
+	return 1
+}
+
+# Restore saved ra/dhcpv6. Deletes RA_SAVE ONLY AFTER uci commit succeeds; on failure
+# keeps RA_SAVE intact and returns non-zero so callers do not write mode=on falsely.
+router_prefer4_leave() {
+	[ -f "$RA_SAVE" ] || return 0
+	ra=$(sed -n 's/^ra=//p' "$RA_SAVE" | head -n 1)
+	v6=$(sed -n 's/^v6=//p' "$RA_SAVE" | head -n 1)
+	[ -n "$v6" ] || v6=$(sed -n 's/^dhcpv6=//p' "$RA_SAVE" | head -n 1)
+	case "$ra" in server|relay|disabled) ;; *) ra=disabled;; esac
+	case "$v6" in server|relay|disabled) ;; *) v6=disabled;; esac
+	if uci -q set dhcp.lan.ra="$ra" && uci -q set dhcp.lan.dhcpv6="$v6" && uci -q commit dhcp; then
+		rm -f "$RA_SAVE"
+		restart_odhcpd_if_running
+		return 0
+	fi
+	uci -q revert dhcp 2>/dev/null
+	logger -t x3-ipv6 "router prefer4: failed to restore saved ra/dhcpv6; keeping $RA_SAVE for retry"
+	return 1
+}
+
+# Restore explicit ra/dhcpv6 values (used for accurate rollback of the current prefer4
+# attempt even when a stale RA_SAVE file already existed before this invocation).
+rollback_ra_to() {
+	_ra=$1
+	_v6=$2
+	case "$_ra" in server|relay|disabled) ;; *) _ra=disabled;; esac
+	case "$_v6" in server|relay|disabled) ;; *) _v6=disabled;; esac
+	if uci -q set dhcp.lan.ra="$_ra" && uci -q set dhcp.lan.dhcpv6="$_v6" && uci -q commit dhcp; then
+		restart_odhcpd_if_running
+		return 0
+	fi
+	uci -q revert dhcp 2>/dev/null
+	return 1
+}
+
+apply() {
+	case "$1" in
+	on)
+		# Single atomic nft batch; 'destroy' is a no-op (rc=0) when table does not exist,
+		# avoiding list-table errors being mistaken for "no table".
+		nft -f - <<'NFTEOF'
+destroy table bridge x3ipv6
+NFTEOF
+		rc=$?
+		[ "$rc" -ne 0 ] && logger -t x3-ipv6 "nft destroy table bridge $TBL failed (rc=$rc)"
+		return $rc;;
+	prefer4)
+		nft -f - <<'NFTEOF'
+destroy table bridge x3ipv6
+table bridge x3ipv6 {
+	chain forward {
+		type filter hook forward priority -150; policy accept;
+		icmpv6 type nd-router-advert drop
+		icmpv6 type nd-router-solicit drop
+		udp dport 547 drop
+		udp sport 547 drop
+	}
+}
+NFTEOF
+		return $?;;
+	*)
+		return 1;;
+	esac
+}
+
+case "$1" in
+	bridge-ra)
+		ensure_bridge_ra
+		exit 0
+		;;
+	prefer4)
+		ensure_bridge_ra
+		entered=0
+		_pre_ra=""
+		_pre_v6=""
+		_had_save=0
+		if is_router; then
+			_pre_ra=$(uci -q get dhcp.lan.ra 2>/dev/null)
+			_pre_v6=$(uci -q get dhcp.lan.dhcpv6 2>/dev/null)
+			[ -f "$RA_SAVE" ] && _had_save=1
+			if ! router_prefer4_enter; then
+				echo "x3-ipv6: router prefer4 关闭本机 RA/DHCPv6 失败，未改 mode（仍为 $(read_mode)）" >&2
+				exit 1
+			fi
+			entered=1
+		fi
+		if ! apply prefer4; then
+			# Roll back local RA suppression to THIS invocation's pre-state (a stale
+			# pre-existing RA_SAVE must not leak older values into rollback).
+			_rb_ok=1
+			if [ "$entered" = 1 ]; then
+				rollback_ra_to "$_pre_ra" "$_pre_v6" || { _rb_ok=0; }
+				if [ "$_rb_ok" = 1 ] && [ "$_had_save" = 0 ]; then
+					rm -f "$RA_SAVE" 2>/dev/null
+				fi
+			fi
+			if [ "$_rb_ok" = 1 ]; then
+				logger -t x3-ipv6 "prefer4 nft batch failed; local RA state rolled back, mode unchanged"
+				echo "x3-ipv6: prefer4 的 nft 规则应用失败（已回滚本次 RA 改动；mode 仍为 $(read_mode)）" >&2
+			else
+				# Double failure: keep RA_SAVE so a later `x3-ipv6 on` can still restore RA.
+				logger -p daemon.err -t x3-ipv6 "prefer4 nft batch failed AND RA rollback commit failed; keeping $RA_SAVE for later 'x3-ipv6 on'"
+				echo "x3-ipv6: prefer4 的 nft 规则应用失败，且 RA 回滚提交也失败（已保留 $RA_SAVE；请检查存储后执行 x3-ipv6 on 重试；mode 仍为 $(read_mode)）" >&2
+			fi
+			exit 1
+		fi
+		if ! write_mode prefer4; then
+			# nft table and local RA change are already live; roll both back so runtime
+			# stays consistent with the unchanged mode file.
+			apply on >/dev/null 2>&1 || true
+			_rb_ok=1
+			if [ "$entered" = 1 ]; then
+				rollback_ra_to "$_pre_ra" "$_pre_v6" || { _rb_ok=0; }
+				if [ "$_rb_ok" = 1 ] && [ "$_had_save" = 0 ]; then
+					rm -f "$RA_SAVE" 2>/dev/null
+				fi
+			fi
+			if [ "$_rb_ok" = 1 ]; then
+				logger -t x3-ipv6 "write $MODE_FILE failed after prefer4 applied; rolled back nft/RA (best effort)"
+				echo "x3-ipv6: 写 $MODE_FILE 失败（已回滚本次 nft/RA 改动；mode 仍为 $(read_mode)）" >&2
+			else
+				logger -p daemon.err -t x3-ipv6 "write $MODE_FILE failed AND RA rollback commit failed; keeping $RA_SAVE for later 'x3-ipv6 on'"
+				echo "x3-ipv6: 写 $MODE_FILE 失败，且 RA 回滚提交也失败（已保留 $RA_SAVE；请检查存储后执行 x3-ipv6 on 重试；mode 仍为 $(read_mode)）" >&2
+			fi
+			exit 1
+		fi
+		echo "x3-ipv6: prefer4 已生效（对客户端需重连 Wi-Fi 才退回 IPv4：拦截新 RA/DHCPv6$(is_router && echo '，并已关本机 odhcpd RA')）"
+		exit 0
+		;;
+	on)
+		# Restore local RA first (if router mode had suppressed it); abort on failure so
+		# RA_SAVE and mode stay intact for retry.
+		if is_router; then
+			if ! router_prefer4_leave; then
+				echo "x3-ipv6: 恢复本机 RA/DHCPv6 配置失败（已保留 $RA_SAVE），mode 未改（仍为 $(read_mode)），请检查存储后重试" >&2
+				exit 1
+			fi
+		else
+			ensure_bridge_ra
+		fi
+		if ! apply on; then
+			logger -t x3-ipv6 "on nft cleanup failed"
+			echo "x3-ipv6: nft 清理失败，mode 仍为 $(read_mode)" >&2
+			exit 1
+		fi
+		if ! write_mode on; then
+			logger -t x3-ipv6 "write $MODE_FILE failed"
+			echo "x3-ipv6: 写 $MODE_FILE 失败" >&2
+			exit 1
+		fi
+		echo "x3-ipv6: on 已生效（正常 IPv6：上游 RA/DHCPv6 直通）"
+		exit 0
+		;;
+	status|"")
+		M=$(read_mode)
+		N=$(nft list table bridge $TBL 2>/dev/null | grep -c 'drop')
+		R=ap; is_router && R=router
+		echo "mode=$M rules=$N topo=$R"
+		exit 0
+		;;
+	*) echo "用法: x3-ipv6 status | on | prefer4 | bridge-ra"; exit 2;;
+esac

@@ -1,0 +1,9 @@
+#!/bin/sh
+# X3 (EN7523) bypass/AP mode: belt-and-suspenders for
+# /etc/sysctl.d/80-x3-ipv6.conf. The sysctl is already applied by
+# /etc/hotplug.d/net/00-sysctl when br-lan is created; re-apply it after
+# interface (re)configuration so the upstream Router Advertisement is
+# accepted even if the net hotplug was missed.
+[ "$INTERFACE" = "lan" ] || exit 0
+[ -e /proc/sys/net/ipv6/conf/br-lan/accept_ra ] || exit 0
+sysctl -e -w net.ipv6.conf.br-lan.accept_ra=2 >/dev/null 2>&1

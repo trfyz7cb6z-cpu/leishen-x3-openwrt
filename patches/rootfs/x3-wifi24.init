@@ -1,0 +1,44 @@
+#!/bin/sh /etc/rc.common
+# 2.4G 延迟启动（雷神 X3）
+# 开机先用 uci 内存 delta 临时禁用 radio0（不写 flash /etc/config/wireless），D 秒后清除该内存 delta
+# 使 radio0 回到 ROM/flash 的 enabled 状态并 wifi up —— 这样任何时刻掉电、stop、disable 服务或重启，
+# flash 上的 wireless 配置都不会残留 disabled=1（同时避免每次启动两次 JFFS2 写磨损）。
+# 延迟秒数：/etc/x3-wifi24.delay（默认 90；0 = 立即用 2.4G，等同关闭延迟机制）。
+START=10
+STOP=98
+
+start() {
+	D=$(cat /etc/x3-wifi24.delay 2>/dev/null || echo 90)
+	case "$D" in ''|*[!0-9]*) D=90;; esac
+	if [ "$D" -le 0 ]; then
+		uci -q delete wireless.radio0.disabled 2>/dev/null
+		/sbin/wifi up radio0 >/dev/null 2>&1 || true
+		return 0
+	fi
+	# Staged (RAM-only /tmp/.uci) delta: netifd/wifi read merged uci and see disabled=1 now,
+	# but /etc/config/wireless on flash is NOT modified.
+	uci -q set wireless.radio0.disabled='1'
+	(
+		# If our subshell is terminated normally or by signal where EXIT runs, drop delta on early exit only via stop().
+		sleep "$D"
+		uci -q delete wireless.radio0.disabled 2>/dev/null
+		rm -f /var/run/x3-wifi24.pid
+		/sbin/wifi up radio0 >/dev/null 2>&1 || true
+		logger -t x3-wifi24 "2.4G radio0 enabled after ${D}s delay"
+	) &
+	echo $! > /var/run/x3-wifi24.pid
+}
+
+stop() {
+	p=$(cat /var/run/x3-wifi24.pid 2>/dev/null)
+	if [ -n "$p" ] && [ -d "/proc/$p" ]; then
+		if tr '\0' ' ' < "/proc/$p/cmdline" 2>/dev/null | grep -q 'x3-wifi24'; then
+			kill "$p" 2>/dev/null || true
+		fi
+	fi
+	rm -f /var/run/x3-wifi24.pid
+	# Clear staged RAM delta -> flash default (disabled=0) restored; no UCI commit.
+	uci -q delete wireless.radio0.disabled 2>/dev/null
+	/sbin/wifi down radio0 >/dev/null 2>&1 || true
+	return 0
+}

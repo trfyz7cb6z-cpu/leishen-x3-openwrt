@@ -1,0 +1,7 @@
+#!/bin/bash
+cd <workspace>/m3-work/openwrt
+source "$(dirname "$0")/env.sh"   # 先 cp env.sh.example env.sh 并改好路径
+CS=$(nproc)
+echo "START $(date -Is) jobs=$CS"
+make -j3 "$@"
+echo "BUILD_RC=$? $(date -Is)"

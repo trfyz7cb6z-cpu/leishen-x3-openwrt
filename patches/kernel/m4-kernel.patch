@@ -1,0 +1,1167 @@
+diff --git a/drivers/net/ethernet/airoha/airoha_eth.c b/drivers/net/ethernet/airoha/airoha_eth.c
+index 6cd996dda..e08d19f22 100644
+--- a/drivers/net/ethernet/airoha/airoha_eth.c
++++ b/drivers/net/ethernet/airoha/airoha_eth.c
+@@ -633,9 +633,10 @@ void airoha_qdma_setup(struct airoha_qdma *qdma, struct airoha_eth *eth,
+ 	qdma->id = id;
+ 	qdma->num_channels = num_channels;
+ 
+-	if (airoha_is(eth, 751627, 7528)) {
++	if (airoha_is(eth, 751627, 7528, 7523)) {
+ 		/* Coalesce up to 16 RX frames or 80 us (4 * 20 us) on RX0/RX1
+-		 * by default.
++		 * by default (EN7523 non-shared path programs per-ring RX
++		 * delay interrupt registers).
+ 		 */
+ 		qdma->rx_coal_frames = 16;
+ 		qdma->rx_coal_ticks = 4;
+@@ -2327,6 +2328,28 @@ static bool airoha_qdma_foe_entry_is_valid(struct airoha_eth *eth, u32 hash)
+ 	       hash != AN7581_AIROHA_RXD4_FOE_ENTRY_INVALID;
+ }
+ 
++/* EN7523 keepalive duplicate copies: with TB_CFG KEEPALIVE=3 (DUP_CPU) and
++ * REG_PPE_KEEPALIVE TCP/UDP/NTU=1, the PPE forwards the original packet and
++ * sends a duplicate "keepalive" copy to the CPU (reasons 0x13 unicast old
++ * header / 0x14 multicast new header / 0x15 duplicate old header).  The
++ * vendor hw_nat PpeRxHandler returns 1 for these reasons, i.e. the CPU
++ * drops the copy (the PPE already forwarded the original) and its
++ * PpeKeepAliveHandler refreshes the FoE timestamp first.  Leaving the copy
++ * in the stack re-injects it into the bridge/tc path and duplicates packets
++ * of an offloaded flow.
++ *
++ * On 7523 we drop the copy and refresh the bound flow's timestamp/state
++ * (airoha_ppe_7523_keepalive_refresh) so active flows do not age out while
++ * they keep sending traffic.  The drops are intentional duplicates and are
++ * not counted as netdev rx_dropped; they are counted in x3_ka_dropped
++ * (exposed in /sys/kernel/debug/ppe/regs).  x3_drop_ka=0 disables both the
++ * drop and the refresh (A/B test).
++ */
++static int x3_drop_ka = 1;
++module_param(x3_drop_ka, int, 0644);
++MODULE_PARM_DESC(x3_drop_ka, "EN7523: drop PPE keepalive duplicate copies (0x13/0x14/0x15) and refresh FoE timestamp (default 1)");
++atomic_long_t x3_ka_dropped;
++
+ static bool airoha_qdma_should_check_ppe_skb(struct airoha_eth *eth,
+ 					     u32 reason)
+ {
+@@ -2624,6 +2647,29 @@ static int airoha_qdma_rx_process(struct airoha_queue *q, int budget)
+ 			 FIELD_GET(EN7523_QDMA_ETH_RXMSG_CRSN_MASK, msg1) :
+ 			 FIELD_GET(AIROHA_RXD4_PPE_CPU_REASON, msg1);
+ 
++		/* EN7523: the PPE already forwarded the original packet; drop
++		 * the keepalive duplicate copy instead of re-injecting it.
++		 * Refresh the bound flow's FoE timestamp first, like the vendor
++		 * PpeKeepAliveHandler, otherwise active flows would age out at
++		 * the hardware BND_AGE timer.
++		 */
++		if (airoha_is(eth, 7523) && READ_ONCE(x3_drop_ka) &&
++		    (reason == AIROHA_PPE_CPU_REASON_KEEPALIVE_UNICAST_OLD_HDR ||
++		     reason == AIROHA_PPE_CPU_REASON_KEEPALIVE_MCAST_NEW_HDR ||
++		     reason == AIROHA_PPE_CPU_REASON_KEEPALIVE_DUP_OLD_HDR)) {
++			atomic_long_inc(&x3_ka_dropped);
++			dev_dbg(eth->dev,
++				"drop PPE keepalive duplicate reason=%u (total=%ld)\n",
++				reason, atomic_long_read(&x3_ka_dropped));
++			if (eth->ppe)
++				airoha_ppe_7523_keepalive_refresh(&eth->ppe->dev,
++								  q->skb);
++			dev_kfree_skb(q->skb);
++			q->skb = NULL;
++			done++;
++			continue;
++		}
++
+ 		if (airoha_qdma_foe_entry_is_valid(eth, hash))
+ 			skb_set_hash(q->skb, jhash_1word(hash, 0),
+ 				     PKT_HASH_TYPE_L4);
+diff --git a/drivers/net/ethernet/airoha/airoha_eth.h b/drivers/net/ethernet/airoha/airoha_eth.h
+index a2bf5161e..b5d29b021 100644
+--- a/drivers/net/ethernet/airoha/airoha_eth.h
++++ b/drivers/net/ethernet/airoha/airoha_eth.h
+@@ -206,7 +206,14 @@ void airoha_eth_get_drvinfo(struct net_device *netdev,
+ #define QDMA_METER_GROUP(_n)			(((_n) >> 8) & 0x3)
+ 
+ #define PPE_DRAM_NUM_ENTRIES		(16 * 1024)
+-#define PPE_ENTRY_SIZE			80
++#define PPE_ENTRY_SIZE			80	/* legacy 80-byte FoE format (AN7552 & V1/V2 non-EN7523) */
++#define PPE_ENTRY_SIZE_EN7523		64	/* EN7523 stock FOE table: 64-byte entries */
++/* Runtime FoE entry size: EN7523 uses the stock 64-byte format; the
++ * remaining supported SoCs (AN7552, 751221/751627/7528 and the 7580/7581/
++ * 7583 family) keep the 80-byte format.
++ */
++#define PPE_ENTRY_SIZE_SOC(_eth)	\
++	(airoha_is((_eth), 7523) ? PPE_ENTRY_SIZE_EN7523 : PPE_ENTRY_SIZE)
+ #define PPE_RAM_NUM_ENTRIES_SHIFT(_n)	((_n) == 512 ? 7 : __ffs((_n) >> 10))
+ #define AIROHA_FOE_ENTRY_WORDS		(PPE_ENTRY_SIZE / sizeof(u32))
+ 
+@@ -697,17 +704,11 @@ struct airoha_foe_ipv6 {
+ 			u32 ib2;
+ 			u32 l2[5];
+ 		} v1;
+-		/* EN7523 keeps the three 6RD words in front of data, like
+-		 * the V1 format, and ends the entry with the full source MAC
+-		 * address, like IPv4 entries: SMAC[47:16], then
+-		 * SMAC[15:0] | PPPoE ID. There is no SMAC table index.
++		/* Reserved words kept for the V1-style 6RD layout; EN7523
++		 * does not use this member (its 64-byte IPv6_5T entry uses
++		 * the compact default member, which carries SMAC_ID/PPPoE_ID
++		 * in src_mac_hi instead of a full source MAC).
+ 		 */
+-		struct {
+-			u32 rsv[3];
+-			u32 data;
+-			u32 ib2;
+-			struct airoha_foe_mac_info l2;
+-		} en7523;
+ 	};
+ };
+ 
+@@ -733,15 +734,32 @@ struct airoha_foe_entry {
+  * data and ib2 are lvalues, l2 is a struct airoha_foe_mac_info_common
+  * pointer.
+  */
+-#define airoha_foe_ipv6_data(_eth, _e)					\
+-	(*(airoha_is(_eth, 7523) ? &(_e)->ipv6.en7523.data :		\
+-				   &(_e)->ipv6.data))
+-#define airoha_foe_ipv6_ib2(_eth, _e)					\
+-	(*(airoha_is(_eth, 7523) ? &(_e)->ipv6.en7523.ib2 :		\
+-				   &(_e)->ipv6.ib2))
+-#define airoha_foe_ipv6_l2(_eth, _e)					\
+-	(airoha_is(_eth, 7523) ? &(_e)->ipv6.en7523.l2.common :		\
+-				 &(_e)->ipv6.l2)
++/* EN7523 64-byte IPv6_5T entries use the same compact layout as the
++ * default member: 36-byte key (src/dst/ports), data@+0x28, ib2@+0x2c and
++ * a 16-byte l2 (vlan1/etype/dest_mac/vlan2/dest_mac_lo/src_mac_hi, where
++ * src_mac_hi carries SMAC_ID[20:16] | PPPOE_ID[15:0]).  This is the layout
++ * of the stock vendor FoE entries (verified against stock dumps and the
++ * hw_nat.ko FoeHashFun/FoeDumpEntry code).
++ */
++#define airoha_foe_ipv6_data(_eth, _e)	((_e)->ipv6.data)
++#define airoha_foe_ipv6_ib2(_eth, _e)	((_e)->ipv6.ib2)
++#define airoha_foe_ipv6_l2(_eth, _e)	(&(_e)->ipv6.l2)
++
++static_assert(offsetof(struct airoha_foe_entry, ipv6.src_ip) == 0x04);
++static_assert(offsetof(struct airoha_foe_entry, ipv6.dest_ip) == 0x14);
++static_assert(offsetof(struct airoha_foe_entry, ipv6.ports) == 0x24);
++static_assert(offsetof(struct airoha_foe_entry, ipv6.data) == 0x28);
++static_assert(offsetof(struct airoha_foe_entry, ipv6.ib2) == 0x2c);
++static_assert(offsetof(struct airoha_foe_entry, ipv6.l2) == 0x30);
++static_assert(offsetof(struct airoha_foe_ipv6, l2.src_mac_hi) == 0x38);
++static_assert(offsetof(struct airoha_foe_entry, ipv6.l2.src_mac_hi) == 0x3c);
++static_assert(offsetof(struct airoha_foe_entry, ipv6.l2.etype) == 0x32);
++static_assert(offsetof(struct airoha_foe_entry, ipv6.l2.dest_mac_hi) == 0x34);
++static_assert(offsetof(struct airoha_foe_entry, ipv6.l2.vlan2) == 0x38);
++static_assert(offsetof(struct airoha_foe_entry, ipv6.l2.dest_mac_lo) == 0x3a);
++static_assert(offsetof(struct airoha_foe_entry, ipv6.l2) +
++	      sizeof(((struct airoha_foe_entry *)0)->ipv6.l2) == 0x40);
++static_assert(sizeof(struct airoha_foe_entry) == 80);
+ 
+ static inline bool
+ airoha_foe_v1_is_ipv6_5t(const struct airoha_foe_entry *entry)
+@@ -1394,6 +1412,8 @@ struct airoha_gdm_port {
+ #define AIROHA_PPE_CPU_REASON_FOE_UNHIT			0x0d
+ #define AIROHA_PPE_CPU_REASON_HIT_UNBIND		0x0e
+ #define AIROHA_PPE_CPU_REASON_HIT_UNBIND_RATE_REACHED	0x0f
++#define AIROHA_PPE_CPU_REASON_KEEPALIVE_UNICAST_OLD_HDR	0x13
++#define AIROHA_PPE_CPU_REASON_KEEPALIVE_MCAST_NEW_HDR	0x14
+ #define AIROHA_PPE_CPU_REASON_KEEPALIVE_DUP_OLD_HDR	0x15
+ 
+ struct airoha_ppe_host_ops {
+@@ -1849,6 +1869,11 @@ void airoha_ppe_set_cpu_port(struct airoha_gdm_dev *dev, u8 ppe_id, u8 fport);
+ bool airoha_ppe_is_enabled(struct airoha_eth *eth, int index);
+ void airoha_ppe_check_skb(struct airoha_ppe_dev *dev, struct sk_buff *skb,
+ 			  u16 hash, bool rx_wlan);
++/* Refresh the FoE timestamp/keepalive state of a bound EN7523 5T flow whose
++ * keepalive copy was just dropped (vendor PpeKeepAliveHandler parity). */
++void airoha_ppe_7523_keepalive_refresh(struct airoha_ppe_dev *dev,
++				       struct sk_buff *skb);
++extern atomic_long_t x3_ka_dropped;
+ void airoha_ppe_check_xpon_skb(struct airoha_ppe_dev *dev, struct sk_buff *skb,
+ 			       u16 hash, u16 ingress_gem);
+ void airoha_ppe_check_lro(struct airoha_qdma *qdma, struct sk_buff *skb,
+diff --git a/drivers/net/ethernet/airoha/airoha_ppe.c b/drivers/net/ethernet/airoha/airoha_ppe.c
+index 89b4611e1..2ceab9df4 100644
+--- a/drivers/net/ethernet/airoha/airoha_ppe.c
++++ b/drivers/net/ethernet/airoha/airoha_ppe.c
+@@ -12,6 +12,7 @@
+ #include <linux/of_platform.h>
+ #include <linux/platform_device.h>
+ #include <linux/rhashtable.h>
++#include <linux/module.h>
+ #include <linux/rtnetlink.h>
+ #include <linux/slab.h>
+ #include <linux/unaligned.h>
+@@ -43,6 +44,25 @@ DEFINE_MUTEX(flow_offload_mutex);
+ DEFINE_SPINLOCK(ppe_lock);
+ static struct airoha_ppe __rcu *whnat_ppe;
+ 
++/* EN7523 IPv6_5T offload.  The 64-byte FoE entry cannot carry a full 6-byte
++ * source MAC for IPv6: src_mac_hi holds SMAC_ID[20:16] | PPPOE_ID[15:0].
++ * SMAC_ID=0x10 selects the "own/ingress MAC, no SMAC-table lookup" selector
++ * used by the stock vendor entries for bridged downstream and routed IPv6
++ * flows (0x00..0x0f index the SMAC rewrite table, 0x11..0x1f undefined).
++ * x3_ipv6_smac_id selects the SMAC_ID used for 7523 IPv6 entries (default
++ * 0x10, only 0x10 is validated end-to-end).  Set x3_ipv6_offload=0 to keep
++ * new IPv6 flows on the CPU path and disable IPv6 LRO entry creation
++ * (already-bound entries stay until aged/destroyed).
++ * Sysfs: /sys/module/airoha_eth/parameters/{x3_ipv6_offload,x3_ipv6_smac_id}
++ * (root writable, 0644; read with READ_ONCE() where latched).
++ */
++static int x3_ipv6_offload = 1;
++module_param(x3_ipv6_offload, int, 0644);
++MODULE_PARM_DESC(x3_ipv6_offload, "EN7523: allow IPv6_5T hardware offload (default 1; 0=keep new IPv6 flows on CPU)");
++static int x3_ipv6_smac_id = 0x10;
++module_param(x3_ipv6_smac_id, int, 0644);
++MODULE_PARM_DESC(x3_ipv6_smac_id, "EN7523 IPv6_5T SMAC_ID field (0x00-0x0f SMAC table index, 0x10 own/ingress MAC; default 0x10)");
++
+ static const struct rhashtable_params airoha_flow_table_params = {
+ 	.head_offset = offsetof(struct airoha_flow_table_entry, node),
+ 	.key_offset = offsetof(struct airoha_flow_table_entry, cookie),
+@@ -116,8 +136,6 @@ static u32 airoha_ppe_get_num_entries_shift(u32 entries)
+ static int airoha_ppe_hw_to_sw_idx(struct airoha_ppe *ppe, u32 hw_idx,
+ 				   u32 *sw_idx)
+ {
+-	u32 sram_num_entries = airoha_ppe_get_total_sram_num_entries(ppe);
+-	u32 dram_num_entries = PPE_DRAM_NUM_ENTRIES;
+ 	u32 ppe_num_entries = airoha_ppe_get_total_num_entries(ppe);
+ 
+ 	if (!airoha_is(ppe->eth, 7523)) {
+@@ -128,27 +146,30 @@ static int airoha_ppe_hw_to_sw_idx(struct airoha_ppe *ppe, u32 hw_idx,
+ 		return 0;
+ 	}
+ 
+-	if (hw_idx < sram_num_entries) {
++	/* EN7523: sw_idx == hash (full hash space shadow table). */
++	if (hw_idx < 0x8000) {
+ 		*sw_idx = hw_idx;
+ 		return 0;
+ 	}
+ 
+-	if (hw_idx >= PPE_DRAM_NUM_ENTRIES &&
+-	    hw_idx < PPE_DRAM_NUM_ENTRIES + dram_num_entries) {
+-		*sw_idx = sram_num_entries + hw_idx - dram_num_entries;
+-		return 0;
+-	}
+-
+ 	return -ERANGE;
+ }
+ 
+-static u32 airoha_ppe_sw_to_hw_idx(struct airoha_ppe *ppe, u32 sw_idx)
++/* SMAC_ID used for EN7523 IPv6_5T entries: 0x10 = own/ingress MAC (stock
++ * default).  0..15 would index the SMAC rewrite table and 17..31 are
++ * undefined, so clamp unknown values to 0x10 to stay on the validated path.
++ */
++static u32 airoha_ppe_7523_smac_id(void)
+ {
+-	u32 sram_num_entries = airoha_ppe_get_total_sram_num_entries(ppe);
++	u32 id = READ_ONCE(x3_ipv6_smac_id) & 0x1f;
+ 
+-	if (airoha_is(ppe->eth, 7523) && sw_idx >= sram_num_entries)
+-		return PPE_DRAM_NUM_ENTRIES + sw_idx - sram_num_entries;
++	return id == 0x10 ? id : (id < 0x10 ? id : 0x10);
++}
+ 
++static u32 airoha_ppe_sw_to_hw_idx(struct airoha_ppe *ppe, u32 sw_idx)
++{
++	/* EN7523: sw_idx == hash (full hash space shadow table). */
++	(void)ppe;
+ 	return sw_idx;
+ }
+ 
+@@ -166,6 +187,13 @@ u32 airoha_ppe_get_total_num_entries(struct airoha_ppe *ppe)
+ 		return AN7552_FOE_DRAM_HASH_BASE +
+ 		       PPE_DRAM_NUM_ENTRIES;
+ 
++	/* EN7523: the hardware indexes the DDR FoE table directly by hash
++	 * (0x0000..0x7fff, 64B entries), so the shadow covers the full hash
++	 * space and sw_idx == hash.
++	 */
++	if (airoha_is(ppe->eth, 7523))
++		return 0x8000;
++
+ 	return sram_num_entries + PPE_DRAM_NUM_ENTRIES;
+ }
+ 
+@@ -326,7 +354,7 @@ static void airoha_ppe_hw_init(struct airoha_ppe *ppe)
+ 
+ 	dev_info(eth->dev, "Initializing PPE Hardware\n");
+ 	sram_num_entries = airoha_ppe_get_total_sram_num_entries(ppe);
+-	sram_tb_size = sram_num_entries * PPE_ENTRY_SIZE;
++	sram_tb_size = sram_num_entries * PPE_ENTRY_SIZE_SOC(eth);
+ 	dram_num_entries = airoha_ppe_get_num_entries_shift(PPE_DRAM_NUM_ENTRIES);
+ 
+ 	sram_num_stats_entries = airoha_ppe_get_num_stats_entries(ppe);
+@@ -347,7 +375,7 @@ static void airoha_ppe_hw_init(struct airoha_ppe *ppe)
+ 			     PPE_CACHE_GATE_DEFAULT);
+ 		airoha_ppe_flush_sram_entries(ppe);
+ 
+-		memset(ppe->foe, 0, PPE_DRAM_NUM_ENTRIES * PPE_ENTRY_SIZE);
++		memset(ppe->foe, 0, PPE_DRAM_NUM_ENTRIES * PPE_ENTRY_SIZE_SOC(eth));
+ 		dma_wmb();
+ 	}
+ 
+@@ -356,8 +384,17 @@ static void airoha_ppe_hw_init(struct airoha_ppe *ppe)
+ 			 i, sram_ppe_num_data_entries, dram_num_entries,
+ 			 sram_num_stats_entries != -EOPNOTSUPP ? sram_num_stats_entries : 0);
+ 
++		/* EN7523: the hardware indexes the SRAM table at hash 0x000..0x1ff
++		 * (512 x 64 B) and the DDR table at hash 0x4000..0x7fff as
++		 * TB_BASE + (hash - 0x4000) * 64. The shadow is indexed by hash
++		 * (foe + hash * 64), so TB_BASE points to the start of the DDR
++		 * half (foe + 0x4000 * 64 = foe + 1 MiB); hash 0x7fff lands in
++		 * the last 64-byte slot of the 2 MiB table (foe + 0x200000).
++		 */
+ 		airoha_fe_wr(eth, REG_PPE_TB_BASE(i),
+-			     lower_32_bits(ppe->foe_dma + sram_tb_size));
++			     lower_32_bits(ppe->foe_dma +
++					   (airoha_is(eth, 7523) ?
++					    0x4000 * PPE_ENTRY_SIZE_SOC(eth) : sram_tb_size)));
+ 
+ 		if (v1) {
+ 			airoha_fe_wr(eth, REG_PPE_BND_AGE0(i),
+@@ -475,6 +512,12 @@ static void airoha_ppe_hw_init(struct airoha_ppe *ppe)
+ 			 * - 1 = 80 Bytes
+ 			 */
+ 
++			/* EN7523 (64-byte entries): the generic 80-byte TB_CFG
++			 * programming below is fully overridden by the exact stock
++			 * value (0xef403fb4) further down; skip it so the bogus
++			 * "SRAM size mismatch" error is not logged.
++			 */
++			if (!airoha_is(eth, 7523)) {
+ 			airoha_fe_rmw(eth, REG_PPE_TB_CFG(i),
+ 				      EN7523_PPE_SRAM_TABLE_EN_MASK |
+ 				      EN7523_PPE_SRAM_HASH1_EN_MASK |
+@@ -523,6 +566,7 @@ static void airoha_ppe_hw_init(struct airoha_ppe *ppe)
+ 					 FIELD_GET(PPE_SRAM_TB_NUM_ENTRY_MASK, tb_cfg),
+ 					 tb_cfg);
+ 			}
++			}
+ 
+ 			/* Match the working vendor (IOWRT stock) PPE register
+ 			 * setup, dumped via devmem from the EN7523 vendor
+@@ -534,13 +578,22 @@ static void airoha_ppe_hw_init(struct airoha_ppe *ppe)
+ 			 * register dump below has TB_ENTRY_SIZE cleared, so restore
+ 			 * that bit after loading the remaining known-good fields.
+ 			 */
+-			airoha_fe_wr(eth, REG_PPE_GLO_CFG(i), 0x00038743);
++			/* Keep the PPE disabled (EN=0) until the tables are in place;
++			 * the "Enable PPE" airoha_fe_set() after the loop sets EN.
++			 */
++			airoha_fe_wr(eth, REG_PPE_GLO_CFG(i), 0x00038742);
+ 			airoha_fe_wr(eth, REG_PPE_PPE_FLOW_CFG(i), 0x06bbf7c0);
+ 			airoha_fe_wr(eth, REG_PPE_IP_PROTO_CHK(i), 0x000f000f);
+ 			airoha_fe_wr(eth, REG_PPE_IP_PROT(i, 0), 0x04291106);
+ 			airoha_fe_wr(eth, REG_PPE_IP_PROT(i, 1), 0x00003a01);
+ 			airoha_fe_wr(eth, REG_PPE_TB_CFG(i), 0xef403fb4);
+-			airoha_fe_set(eth, REG_PPE_TB_CFG(i), PPE_TB_ENTRY_SIZE_MASK);
++			/* NOTE: stock (EN7523) leaves TB_ENTRY_SIZE clear -> 64-byte
++			 * FoE entries.  Other V2 SoCs (e.g. EN7580) keep the 80-byte
++			 * entry format used by PPE_ENTRY_SIZE_SOC().
++			 */
++			if (!airoha_is(eth, 7523))
++				airoha_fe_set(eth, REG_PPE_TB_CFG(i),
++					      PPE_TB_ENTRY_SIZE_MASK);
+ 			airoha_fe_wr(eth, REG_PPE_TB_HASH_CFG(i), 0x31003001);
+ 			/* Remaining vendor PPE config registers (dumped from stock
+ 			 * fw): KA, MIRROR, L2 bridge cfg / ethertype enable.
+@@ -554,22 +607,29 @@ static void airoha_ppe_hw_init(struct airoha_ppe *ppe)
+ 				     FIELD_PREP(PPE_KEEPALIVE_NTU_MASK, 1));
+ 			airoha_fe_wr(eth, REG_PPE_MIRROR(i),
+ 				     FIELD_PREP(PPE_MIRROR_SPTAG_MASK, 0x21));
+-			airoha_fe_wr(eth, REG_PPE_L2B(i),
+-				     PPE_L2B_DMAC_EN |
+-				     PPE_L2B_SMAC_EN |
+-				     PPE_L2B_VID_EN |
+-				     PPE_L2B_PBITS_EN |
+-				     PPE_L2B_SPORT_EN |
+-				     PPE_L2B_ETYPE_EN |
+-				     PPE_L2B_DSCP_EN |
+-				     PPE_L2B_TLS_DIS_DMAC |
+-				     PPE_L2B_TLS_DIS_PBITS |
+-				     PPE_L2B_TLS_DIS_OTHER |
+-				     PPE_L2B_ETYPE_BLIST |
+-				     PPE_L2B_NO_IP_EN |
+-				     PPE_L2B_BC_EN |
+-				     PPE_L2B_SECOND_VLAN_EN);
+-			airoha_fe_wr(eth, PPE_L2B_ETYPE(i), PPE_L2B_ETYPE_DEFAULT_MASK);
++			/* Stock (working) values: L2B=0x001b077f (MC_EN set, NO_IP_EN clear),
++			 * L2B_ETYPE=0x3f003f1b (stock ethertype table), read via devmem.
++			 */
++			airoha_fe_wr(eth, REG_PPE_L2B(i), 0x001b077f);
++			airoha_fe_wr(eth, PPE_L2B_ETYPE(i), 0x3f003f1b);
++			/* Vendor PPE ethertype walk table (0xED0..0xEEC): the enable
++			 * bits in L2B_ETYPE (0x3F003F1B) mean nothing unless the
++			 * ethertype slots are filled in; without slot 3 = 0x0800 the
++			 * PPE cannot walk past the ethertype to the IP header and
++			 * never does the IPv4 5T lookup (vendor ppe_set_ether_type,
++			 * hw_nat 0xc7c4).
++			 */
++			{
++				static const u32 etbl[8] = {
++					0x88a88100, 0x08000000, 0x000086dd, 0x00000000,
++					0x8863c021, 0xc2238021, 0xc023c057, 0x00000000,
++				};
++				int ej;
++
++				for (ej = 0; ej < 8; ej++)
++					airoha_fe_wr(eth, PPE_L2B_ETYPE_IDX(i, ej * 2),
++						     etbl[ej]);
++			}
+ 			/* Give every egress forwarding port a generous MTU so a
+ 			 * full-size offloaded frame is never bounced to the CPU
+ 			 * with HIT_BIND_EXCEED_MTU. The hardware-forwarded path may
+@@ -640,8 +700,9 @@ static void airoha_ppe_hw_init(struct airoha_ppe *ppe)
+ 			airoha_fe_clear(eth, REG_PPE_GLO_CFG(i),
+ 					PPE_GLO_CFG_EN_MASK);
+ 		} else {
+-			airoha_fe_clear(eth, REG_PPE_PPE_FLOW_CFG(i),
+-					PPE_FLOW_CFG_IP6_6RD_MASK);
++			if (!airoha_is(eth, 7523))
++				airoha_fe_clear(eth, REG_PPE_PPE_FLOW_CFG(i),
++						PPE_FLOW_CFG_IP6_6RD_MASK);
+ 
+ 			/* Enable PPE */
+ 			airoha_fe_set(eth, REG_PPE_GLO_CFG(i),
+@@ -2122,17 +2183,13 @@ static int airoha_ppe_foe_entry_prepare(struct airoha_eth *eth,
+ 
+ 		mac_info = (struct airoha_foe_mac_info *)l2;
+ 		mac_info->pppoe_id = data->pppoe.sid;
+-	} else if (airoha_is(eth, 7523)) {
+-		/* EN7523 IPv6 entries carry the source MAC address itself.
+-		 * An SMAC table index there is sent as the address
+-		 * (00:01:00:00:00:00 for index 1) and the packets are lost.
+-		 */
+-		l2->src_mac_hi = get_unaligned_be32(data->eth.h_source);
+-		hwe->ipv6.en7523.l2.src_mac_lo =
+-			get_unaligned_be16(data->eth.h_source + 4);
+-		hwe->ipv6.en7523.l2.pppoe_id = data->pppoe.sid;
+ 	} else {
+-		l2->src_mac_hi = FIELD_PREP(AIROHA_FOE_MAC_SMAC_ID, smac_id) |
++		u8 sid = smac_id;
++
++		if (airoha_is(eth, 7523) &&
++		    type >= PPE_PKT_TYPE_IPV6_ROUTE_3T)
++			sid = airoha_ppe_7523_smac_id();
++		l2->src_mac_hi = FIELD_PREP(AIROHA_FOE_MAC_SMAC_ID, sid) |
+ 				 FIELD_PREP(AIROHA_FOE_MAC_PPPOE_ID,
+ 					    data->pppoe.sid);
+ 	}
+@@ -2443,7 +2500,7 @@ airoha_ppe_foe_get_entry_locked(struct airoha_ppe *ppe, u32 sw_idx)
+ 
+ 	if (sw_idx < sram_num_entries) {
+ 		u32 hw_idx = airoha_ppe_sw_to_hw_idx(ppe, sw_idx);
+-		u32 *hwe = ppe->foe + sw_idx * PPE_ENTRY_SIZE;
++		u32 *hwe = ppe->foe + sw_idx * PPE_ENTRY_SIZE_SOC(ppe->eth);
+ 		bool ppe2 = sw_idx >= ppe->eth->soc->ppe_sram_entries;
+ 		struct airoha_eth *eth = ppe->eth;
+ 		u32 val;
+@@ -2460,12 +2517,12 @@ airoha_ppe_foe_get_entry_locked(struct airoha_ppe *ppe, u32 sw_idx)
+ 			return NULL;
+ 		}
+ 
+-		for (i = 0; i < AIROHA_FOE_ENTRY_WORDS; i++)
++		for (i = 0; i < PPE_ENTRY_SIZE_SOC(eth) / sizeof(u32); i++)
+ 			hwe[i] = airoha_fe_rr(eth,
+ 					      REG_PPE_RAM_ENTRY(ppe2, i));
+ 	}
+ 
+-	return ppe->foe + sw_idx * PPE_ENTRY_SIZE;
++	return ppe->foe + sw_idx * PPE_ENTRY_SIZE_SOC(ppe->eth);
+ }
+ 
+ static int airoha_ppe_foe_read_entry_locked(struct airoha_ppe *ppe,
+@@ -2479,7 +2536,15 @@ static int airoha_ppe_foe_read_entry_locked(struct airoha_ppe *ppe,
+ 		return -ETIMEDOUT;
+ 
+ 	dma_rmb();
+-	memcpy(entry, hwe, sizeof(*entry));
++	/* The EN7523 FoE slot is PPE_ENTRY_SIZE_SOC() (64) bytes while
++	 * struct airoha_foe_entry is 80 bytes (it still carries the 76-byte
++	 * IPv6 layout). Never read past the slot: the last slot of the 2 MB
++	 * shadow is directly followed by the nomap NPU reserved memory, so a
++	 * full-struct memcpy there faults (panic_on_oops) in the debugfs
++	 * full-table walks.
++	 */
++	memset(entry, 0, sizeof(*entry));
++	memcpy(entry, hwe, PPE_ENTRY_SIZE_SOC(ppe->eth));
+ 	airoha_ppe_foe_decode_entry(ppe->eth, entry);
+ 	return 0;
+ }
+@@ -2599,13 +2664,13 @@ static bool airoha_ppe_foe_compare_entry(struct airoha_flow_table_entry *e,
+ 
+ static int airoha_ppe_foe_commit_sram_entry(struct airoha_ppe *ppe, u32 sw_idx)
+ {
+-	struct airoha_foe_entry *hwe = ppe->foe + sw_idx * PPE_ENTRY_SIZE;
++	struct airoha_foe_entry *hwe = ppe->foe + sw_idx * PPE_ENTRY_SIZE_SOC(ppe->eth);
+ 	bool ppe2 = sw_idx >= ppe->eth->soc->ppe_sram_entries;
+ 	u32 hw_idx = airoha_ppe_sw_to_hw_idx(ppe, sw_idx);
+ 	u32 *ptr = (u32 *)hwe, val;
+ 	int i, err;
+ 
+-	for (i = 0; i < AIROHA_FOE_ENTRY_WORDS; i++)
++	for (i = 0; i < PPE_ENTRY_SIZE_SOC(ppe->eth) / sizeof(u32); i++)
+ 		airoha_fe_wr(ppe->eth, REG_PPE_RAM_ENTRY(ppe2, i), ptr[i]);
+ 
+ 	wmb();
+@@ -2628,7 +2693,7 @@ static int airoha_ppe_foe_commit_entry(struct airoha_ppe *ppe,
+ 				       u32 sw_idx, bool rx_wlan)
+ {
+ 	u32 sram_num_entries = airoha_ppe_get_total_sram_num_entries(ppe);
+-	struct airoha_foe_entry *hwe = ppe->foe + sw_idx * PPE_ENTRY_SIZE;
++	struct airoha_foe_entry *hwe = ppe->foe + sw_idx * PPE_ENTRY_SIZE_SOC(ppe->eth);
+ 	u32 ts = airoha_ppe_get_timestamp(ppe);
+ 	struct airoha_eth *eth = ppe->eth;
+ 	struct airoha_foe_entry encoded;
+@@ -2637,7 +2702,7 @@ static int airoha_ppe_foe_commit_entry(struct airoha_ppe *ppe,
+ 
+ 	airoha_ppe_foe_encode_entry(eth, &encoded, e, hwe);
+ 	memcpy(&hwe->words[1], &encoded.words[1],
+-	       PPE_ENTRY_SIZE - sizeof(hwe->words[0]));
++	       PPE_ENTRY_SIZE_SOC(eth) - sizeof(hwe->words[0]));
+ 	wmb();
+ 
+ 	e->ib1 &= ~AIROHA_FOE_IB1_BIND_TIMESTAMP;
+@@ -2654,13 +2719,19 @@ static int airoha_ppe_foe_commit_entry(struct airoha_ppe *ppe,
+ 			sw_idx);
+ 
+ 	if (sw_idx < sram_num_entries) {
+-		if (npu && eth->ppe_host_ops && eth->ppe_host_ops->npu_foe_commit) {
++		/* The OpenNPU fw only handles 80-byte FOE entries (it returns -EINVAL
++		 * for anything else and the old code then skipped the FE-window
++		 * fallback). With 64-byte entries (EN7523 stock format) always use
++		 * the direct FE-window SRAM commit instead.
++		 */
++		if (npu && eth->ppe_host_ops && eth->ppe_host_ops->npu_foe_commit &&
++		    PPE_ENTRY_SIZE_SOC(eth) == 80) {
+ 			dma_addr_t addr = ppe->foe_dma +
+-					  sw_idx * PPE_ENTRY_SIZE;
++					  sw_idx * PPE_ENTRY_SIZE_SOC(eth);
+ 			bool ppe2 = sw_idx >= eth->soc->ppe_sram_entries;
+ 
+ 			err = eth->ppe_host_ops->npu_foe_commit(npu, addr,
+-							   PPE_ENTRY_SIZE,
++							   PPE_ENTRY_SIZE_SOC(eth),
+ 							   airoha_ppe_sw_to_hw_idx(ppe, sw_idx),
+ 							   ppe2);
+ 		} else {
+@@ -2679,7 +2750,7 @@ static int airoha_ppe_foe_commit_entry(struct airoha_ppe *ppe,
+ static u32 *airoha_ppe_v1_slot(struct airoha_ppe *ppe, u16 hash)
+ {
+ 	return (u32 *)((u8 *)ppe->foe +
+-			 (size_t)hash * PPE_ENTRY_SIZE);
++			 (size_t)hash * PPE_ENTRY_SIZE_SOC(ppe->eth));
+ }
+ 
+ static void airoha_ppe_v1_invalidate_entry(struct airoha_ppe *ppe, u16 hash)
+@@ -2792,61 +2863,49 @@ airoha_ppe_foe_commit_subflow_entry(struct airoha_ppe *ppe,
+ 				    struct airoha_flow_table_entry *e,
+ 				    u32 sw_idx, bool rx_wlan)
+ {
+-	u32 mask = AIROHA_FOE_IB1_BIND_PACKET_TYPE | AIROHA_FOE_IB1_BIND_UDP;
+ 	struct airoha_foe_entry hwe;
+ 	struct airoha_flow_table_entry *f;
+-	int type;
+-
+-	if (airoha_ppe_foe_read_entry_locked(ppe, sw_idx, &hwe)) {
+-		dev_err(ppe->eth->dev,
+-			"Failed to get locked entry for subflow commit (hash: %u)\n",
+-			sw_idx);
+-		return -EINVAL;
+-	}
++	int err, type;
+ 
++	/* Both callers pass an L2 bridge flow from ppe->l2_flows; the subflow
++	 * node is only linked after the hardware commit succeeds so a failed
++	 * commit cannot leak or duplicate l2_flows subflow entries.
++	 */
++	if (e->type != FLOW_TYPE_L2)
++		return -EOPNOTSUPP;
+ 	f = kzalloc(sizeof(*f), GFP_ATOMIC);
+ 	if (!f) {
+ 		dev_err(ppe->eth->dev, "OOM in subflow commit\n");
+ 		return -ENOMEM;
+ 	}
+ 
+-	hlist_add_head(&f->l2_subflow_node, &e->l2_flows);
+-	f->type = FLOW_TYPE_L2_SUBFLOW;
+-	f->hash = sw_idx;
+-
+-	hwe.ib1 = (hwe.ib1 & mask) | (e->data.ib1 & ~mask);
+-
++	/* Bind the prepared L2 bridge entry as-is: the hardware-learned slot
++	 * can carry an unrelated packet type (e.g. IPv4 5T) and zero/foreign
++	 * key fields which must not leak into the bridge entry, otherwise the
++	 * hardware never matches it.
++	 */
++	memcpy(&hwe, &e->data, sizeof(hwe));
+ 	type = FIELD_GET(AIROHA_FOE_IB1_BIND_PACKET_TYPE, hwe.ib1);
+-	if (type >= PPE_PKT_TYPE_IPV6_ROUTE_3T) {
+-		if (airoha_is(ppe->eth, 7523)) {
+-			/* Full source MAC, as in airoha_ppe_foe_entry_prepare() */
+-			hwe.ipv6.en7523.l2 = e->data.bridge.l2;
+-		} else {
+-			memcpy(&hwe.ipv6.l2, &e->data.bridge.l2,
+-			       sizeof(hwe.ipv6.l2));
+-			hwe.ipv6.l2.src_mac_hi =
+-				FIELD_PREP(AIROHA_FOE_MAC_SMAC_ID, 0xf);
+-		}
+-		airoha_foe_ipv6_ib2(ppe->eth, &hwe) = e->data.bridge.ib2;
+-	} else if (type == PPE_PKT_TYPE_BRIDGE) {
+-		hwe.bridge.l2 = e->data.bridge.l2;
+-		hwe.bridge.ib2 = e->data.bridge.ib2;
+-	} else {
+-		hwe.ipv4.l2 = e->data.bridge.l2;
+-		hwe.ipv4.ib2 = e->data.bridge.ib2;
+-		if (type == PPE_PKT_TYPE_IPV4_HNAPT)
+-			memcpy(&hwe.ipv4.new_tuple, &hwe.ipv4.orig_tuple,
+-			       sizeof(hwe.ipv4.new_tuple));
++	if (type != PPE_PKT_TYPE_BRIDGE) {
++		kfree(f);
++		return -EOPNOTSUPP;
+ 	}
++	hwe.bridge.l2 = e->data.bridge.l2;
++	hwe.bridge.ib2 = e->data.bridge.ib2;
++	hwe.bridge.data = e->data.bridge.data;
+ 
+-	if (type >= PPE_PKT_TYPE_IPV6_ROUTE_3T)
+-		airoha_foe_ipv6_data(ppe->eth, &hwe) = e->data.bridge.data;
+-	else if (type == PPE_PKT_TYPE_BRIDGE)
+-		hwe.bridge.data = e->data.bridge.data;
+-	else
+-		hwe.ipv4.data = e->data.bridge.data;
+-	airoha_ppe_foe_commit_entry(ppe, &hwe, sw_idx, rx_wlan);
++	err = airoha_ppe_foe_commit_entry(ppe, &hwe, sw_idx, rx_wlan);
++	if (err) {
++		dev_err(ppe->eth->dev,
++			"Failed to commit L2 subflow at hash %u, err %d\n",
++			sw_idx, err);
++		kfree(f);
++		return err;
++	}
+ 
++	hlist_add_head(&f->l2_subflow_node, &e->l2_flows);
++	f->type = FLOW_TYPE_L2_SUBFLOW;
++	f->hash = sw_idx;
+ 	return 0;
+ }
+ 
+@@ -3319,6 +3378,12 @@ void airoha_ppe_check_lro(struct airoha_qdma *qdma, struct sk_buff *skb,
+ 
+ 	type = tuple.family == AIROHA_PPE_TUPLE_IPV4 ?
+ 		PPE_PKT_TYPE_IPV4_HNAPT : PPE_PKT_TYPE_IPV6_ROUTE_5T;
++	/* x3_ipv6_offload=0 means "no IPv6_5T hardware entries on 7523"; also
++	 * skip the LRO CPU-delivery IPv6 entry so the switch is consistent.
++	 */
++	if (type == PPE_PKT_TYPE_IPV6_ROUTE_5T && airoha_is(eth, 7523) &&
++	    !READ_ONCE(x3_ipv6_offload))
++		return;
+ 	if (airoha_ppe_foe_entry_prepare(eth, &entry, NULL, type, &data,
+ 					 IPPROTO_TCP, dsfield, NULL, NULL,
+ 					 NULL))
+@@ -3466,6 +3531,188 @@ airoha_ppe_find_pending_flow_by_skb(struct airoha_ppe *ppe, struct sk_buff *skb,
+ 	return NULL;
+ }
+ 
++/* EN7523 5T bind: IPv4 HNAPT and IPv6 route 5T share the same vendor
++ * FoeHashFun hash_type 0 slot group, V = 4 * fold7(0x34567812 ^ XOR(key)),
++ * four slots per group in the 512-entry SRAM table (0..0x1ff).  The key is
++ * the 3 words w1..w3 for IPv4 and the 9 words w1..w9 for IPv6 (src/dst
++ * address words + ports).  Reuses the same flow's old slot first, then a
++ * free slot, then an UNBIND slot; a bucket full of other flows' BIND
++ * entries is left alone (vendor semantics).  The flow is committed at the
++ * picked slot and moved to foe_flow[pick].  Returns 0 when bound.
++ */
++static int airoha_ppe_7523_foe_bind(struct airoha_ppe *ppe,
++				    struct airoha_flow_table_entry *e,
++				    struct sk_buff *skb, u16 gem, bool rx_wlan)
++{
++	u32 kw[9], num_key;
++	u32 ptype = FIELD_GET(AIROHA_FOE_IB1_BIND_PACKET_TYPE, e->data.ib1);
++	u32 r8 = 0x34567812u;
++	u32 f, v, j, pick = 0xffffffffu;
++	u32 free_slot = 0xffffffffu, unbind_slot = 0xffffffffu;
++	int err;
++
++	switch (ptype) {
++	case PPE_PKT_TYPE_IPV4_HNAPT:
++		num_key = 3;
++		break;
++	case PPE_PKT_TYPE_IPV6_ROUTE_5T:
++		if (!READ_ONCE(x3_ipv6_offload))
++			return -EOPNOTSUPP;
++		num_key = 9;
++		break;
++	default:
++		return -EOPNOTSUPP;
++	}
++
++	memcpy(kw, &e->data.words[1], num_key * sizeof(u32));
++	for (j = 0; j < num_key; j++)
++		r8 ^= kw[j];
++	f = (r8 & 0x7fu) ^ ((r8 >> 7) & 0x7fu) ^
++	    ((r8 >> 14) & 0x7fu) ^ ((r8 >> 21) & 0x7fu) ^
++	    ((r8 >> 28) & 0x7fu);
++	v = (f << 2) & 0x1ffu;
++	/* Vendor FoeHashFun applies the multicast class to the 5T bucket:
++	 * stock dump verification (x3-owrt/reports/stock_foe_entries.csv)
++	 * puts 18/18 IPv6 and 12/12 IPv4 multicast entries in
++	 * [V ^ 0xc0, (V ^ 0xc0) + 3] instead of [V, V + 3].  Unicast flows
++	 * are unaffected; the candidate filter currently rejects multicast
++	 * destinations, so this only keeps the hash function faithful.
++	 */
++	if (ptype == PPE_PKT_TYPE_IPV6_ROUTE_5T) {
++		if ((kw[4] & 0xff000000u) == 0xff000000u)
++			v ^= 0xc0u;
++	} else if ((kw[1] & 0xf0000000u) == 0xe0000000u) {
++		v ^= 0xc0u;
++	}
++
++	for (j = 0; j < 4; j++) {
++		u32 s2 = (v + j) & 0x1ffu;
++		u32 *hw2 = (u32 *)((u8 *)ppe->foe +
++				   (size_t)s2 * PPE_ENTRY_SIZE_SOC(ppe->eth));
++		u32 st2 = (hw2[0] >> 28) & 3u;
++
++		/* Same-key match is packet type + UDP bit + VLAN/PPPoE match
++		 * signature + the 3/9 tuple words.  Comparing only ptype and
++		 * the tuple would let e.g. a TCP and a UDP flow with the same
++		 * IP/ports (same hash) overwrite each other's slot.
++		 */
++		if (((hw2[0] ^ e->data.ib1) &
++		     (AIROHA_FOE_IB1_BIND_PACKET_TYPE |
++		      AIROHA_FOE_IB1_BIND_UDP |
++		      AIROHA_FOE_IB1_BIND_PPPOE |
++		      AIROHA_FOE_IB1_BIND_VPM |
++		      AIROHA_FOE_IB1_BIND_VLAN_LAYER)) == 0 &&
++		    ((hw2[0] >> 25) & 7u) == ptype &&
++		    !memcmp(&hw2[1], kw, num_key * sizeof(u32))) {
++			pick = s2;
++			break;
++		}
++		if (st2 == 0 && free_slot == 0xffffffffu)
++			free_slot = s2;
++		else if (st2 == 1 && unbind_slot == 0xffffffffu)
++			unbind_slot = s2;
++	}
++	if (pick == 0xffffffffu)
++		pick = free_slot;
++	if (pick == 0xffffffffu)
++		pick = unbind_slot;
++	if (pick == 0xffffffffu)
++		return -ENOSPC;
++
++	/* The flow's cached ib1 may still carry the state of the aged-out
++	 * hardware entry (INVALID/UNBIND after the timer fired); the commit
++	 * writes e->data.ib1, so restore BIND explicitly.
++	 */
++	e->data.ib1 &= ~AIROHA_FOE_IB1_BIND_STATE;
++	e->data.ib1 |= FIELD_PREP(AIROHA_FOE_IB1_BIND_STATE,
++				  AIROHA_FOE_STATE_BIND);
++	e->data.ib1 &= ~AIROHA_FOE_IB1_BIND_TTL; /* TTL=0 like stock */
++	e->data.ib1 |= AIROHA_FOE_IB1_BIND_KEEPALIVE; /* stock live BND entries */
++	err = airoha_ppe_vlan_prepare(ppe, e, skb, gem, &e->data);
++	if (err)
++		return err;
++	err = airoha_ppe_foe_commit_entry(ppe, &e->data, pick, rx_wlan);
++	if (err)
++		return err;
++	if (e->hash != pick) {
++		hlist_del_init(&e->list);
++		hlist_add_head(&e->list, &ppe->foe_flow[pick]);
++		e->hash = pick;
++	}
++	return 0;
++}
++
++/* Find an already bound EN7523 IPv4 5T flow matching this frame (used to
++ * re-bind a flow whose hardware entry aged out to UNBIND).
++ */
++static struct airoha_flow_table_entry *
++airoha_ppe_7523_find_bound_flow(struct airoha_ppe *ppe, struct sk_buff *skb,
++				u16 gem)
++{
++	struct airoha_ppe_skb_tuple tuple;
++	struct airoha_flow_table_entry *e;
++	u32 i;
++
++	if (!airoha_ppe_skb_find_tuple(skb, &tuple) ||
++	    !airoha_ppe_skb_tuple_is_candidate(&tuple))
++		return NULL;
++
++	/* 7523 bind only picks SRAM slots < 0x200, so scanning the first 512
++	 * foe_flow[] buckets is complete today.  If a DDR fallback is ever
++	 * added this bound must grow (and LRO entries live in ppe->lro[]).
++	 */
++	for (i = 0; i < 0x200; i++)
++		hlist_for_each_entry(e, &ppe->foe_flow[i], list) {
++			u16 tci;
++			bool keep;
++
++			u32 pt;
++
++			if (e->type != FLOW_TYPE_L4)
++				continue;
++			pt = FIELD_GET(AIROHA_FOE_IB1_BIND_PACKET_TYPE,
++				       e->data.ib1);
++			if (pt != PPE_PKT_TYPE_IPV4_HNAPT &&
++			    !(pt == PPE_PKT_TYPE_IPV6_ROUTE_5T &&
++			      READ_ONCE(x3_ipv6_offload)))
++				continue;
++			if (!airoha_ppe_foe_entry_match_skb_tuple(e, &tuple))
++				continue;
++			if (airoha_ppe_vlan_match(ppe, &e->vlan_path, skb, gem,
++						  &tci, &keep))
++				return e;
++		}
++	return NULL;
++}
++
++/* Vendor parity for dropped keepalive copies (reasons 0x13/0x14/0x15): the
++ * hw_nat PpeKeepAliveHandler refreshes the FoE entry timestamp so an active
++ * offloaded flow does not age out at the hardware BND_AGE timer.  We look the
++ * bound 5T flow up by tuple and re-commit its shadow entry (updates the
++ * timestamp from REG_FE_FOE_TS and keeps the KEEPALIVE state bit).  Called
++ * from the RX path before the duplicate copy is freed; no-op for non-7523.
++ */
++void airoha_ppe_7523_keepalive_refresh(struct airoha_ppe_dev *dev,
++				       struct sk_buff *skb)
++{
++	struct airoha_ppe *ppe = container_of(dev, struct airoha_ppe, dev);
++	struct airoha_flow_table_entry *e;
++
++	if (!airoha_is(ppe->eth, 7523) || !ppe->foe)
++		return;
++
++	spin_lock_bh(&ppe_lock);
++	e = airoha_ppe_7523_find_bound_flow(ppe, skb, AIROHA_PPE_RX_GEM_NONE);
++	if (e && e->hash < 0x200 && e->type == FLOW_TYPE_L4) {
++		e->data.ib1 |= AIROHA_FOE_IB1_BIND_KEEPALIVE;
++		if (airoha_ppe_foe_commit_entry(ppe, &e->data, e->hash, false))
++			dev_dbg(ppe->eth->dev,
++				"keepalive refresh failed for flow %u\n",
++				e->hash);
++	}
++	spin_unlock_bh(&ppe_lock);
++}
++
+ static void airoha_ppe_foe_insert_entry(struct airoha_ppe *ppe,
+ 					struct sk_buff *skb,
+ 					u32 sw_idx, bool rx_wlan, u16 gem)
+@@ -3476,6 +3723,7 @@ static void airoha_ppe_foe_insert_entry(struct airoha_ppe *ppe,
+ 	bool commit_done = false;
+ 	struct hlist_node *n;
+ 	u32 index, state;
++	int err;
+ 
+ 	spin_lock_bh(&ppe_lock);
+ 
+@@ -3485,7 +3733,11 @@ static void airoha_ppe_foe_insert_entry(struct airoha_ppe *ppe,
+ 		goto unlock;
+ 
+ 	state = FIELD_GET(AIROHA_FOE_IB1_BIND_STATE, hwe->ib1);
+-	if (state == AIROHA_FOE_STATE_BIND)
++	/* On 7523 sw_idx is the RX-reported hash, not the FoE table index; a
++	 * BIND entry in that shadow slot says nothing about our pending flow,
++	 * so only the legacy 7552 path may use this early-out.
++	 */
++	if (state == AIROHA_FOE_STATE_BIND && !airoha_is(ppe->eth, 7523))
+ 		goto unlock;
+ 
+ 	if (airoha_is(ppe->eth, 7523, 7552)) {
+@@ -3498,21 +3750,59 @@ static void airoha_ppe_foe_insert_entry(struct airoha_ppe *ppe,
+ 		 */
+ 		e = airoha_ppe_find_pending_flow_by_skb(ppe, skb, gem);
+ 		if (e) {
+-			int err;
+-
+-			err = airoha_ppe_vlan_prepare(ppe, e, skb, gem, &e->data);
+-			if (!err)
+-				err = airoha_ppe_foe_commit_entry(ppe, &e->data,
+-								  sw_idx, rx_wlan);
+-			if (!err) {
+-				hlist_del_init(&e->list);
+-				hlist_add_head(&e->list,
+-					       &ppe->foe_flow[sw_idx]);
+-				e->hash = sw_idx;
++			if (airoha_is(ppe->eth, 7523)) {
++				/* EN7523 64-byte FoE entries fit IPv4 HNAPT and
++				 * IPv6 route 5T; 3T/DSLITE/6RD and the L2 bridge
++				 * type stay on the CPU path.
++				 */
++				u32 pt = FIELD_GET(AIROHA_FOE_IB1_BIND_PACKET_TYPE,
++						   e->data.ib1);
++
++				if (pt == PPE_PKT_TYPE_IPV4_HNAPT ||
++				    (pt == PPE_PKT_TYPE_IPV6_ROUTE_5T &&
++				     READ_ONCE(x3_ipv6_offload)))
++					err = airoha_ppe_7523_foe_bind(ppe, e, skb,
++								       gem, rx_wlan);
++				else
++					err = -EOPNOTSUPP;
++			} else {
++				err = airoha_ppe_vlan_prepare(ppe, e, skb, gem,
++							      &e->data);
++				if (!err)
++					err = airoha_ppe_foe_commit_entry(ppe,
++									  &e->data,
++									  sw_idx,
++									  rx_wlan);
++				if (!err) {
++					hlist_del_init(&e->list);
++					hlist_add_head(&e->list,
++						       &ppe->foe_flow[sw_idx]);
++					e->hash = sw_idx;
++				}
+ 			}
+ 		}
+ 
+-		if (e || !airoha_is(ppe->eth, 7552))
++		if (e)
++			goto unlock;
++		if (airoha_is(ppe->eth, 7523)) {
++			/* A bound flow whose hardware entry aged out (HIT_UNBIND)
++			 * is no longer in pending_flows (it moved to foe_flow[] on
++			 * bind) and this path never re-learned it. Look it up by
++			 * tuple and re-bind it at its vendor ht0 slot instead of
++			 * leaving it on the CPU path forever.
++			 */
++			e = airoha_ppe_7523_find_bound_flow(ppe, skb, gem);
++			if (e) {
++				airoha_ppe_7523_foe_bind(ppe, e, skb, gem, rx_wlan);
++				goto unlock;
++			}
++			/* 7523 L2 bridge rules are rejected in
++			 * flow_offload_replace (uncharacterized L2B slot), and
++			 * non-5T packet types stay on the CPU path.
++			 */
++			goto unlock;
++		}
++		if (!airoha_is(ppe->eth, 7552))
+ 			goto unlock;
+ 	}
+ 
+@@ -3547,8 +3837,14 @@ static void airoha_ppe_foe_insert_entry(struct airoha_ppe *ppe,
+ 	airoha_ppe_foe_set_bridge_addrs(&br, eth_hdr(skb));
+ 	e = rhashtable_lookup_fast(&ppe->l2_flows, &br,
+ 				   airoha_l2_flow_table_params);
+-	if (e && !airoha_ppe_vlan_prepare(ppe, e, skb, gem, &e->data))
+-		airoha_ppe_foe_commit_subflow_entry(ppe, e, sw_idx, rx_wlan);
++	if (e && !airoha_ppe_vlan_prepare(ppe, e, skb, gem, &e->data)) {
++		err = airoha_ppe_foe_commit_subflow_entry(ppe, e, sw_idx,
++							  rx_wlan);
++		if (err)
++			dev_dbg(ppe->eth->dev,
++				"L2 subflow commit failed at hash %u: %d\n",
++				sw_idx, err);
++	}
+ unlock:
+ 	spin_unlock_bh(&ppe_lock);
+ }
+@@ -3794,6 +4090,14 @@ static int airoha_ppe_flow_offload_replace(struct airoha_eth *eth,
+ 			flow_rule_match_ip(rule, &match);
+ 			dsfield = match.key->tos;
+ 		}
++
++		if (flow_rule_match_key(rule, FLOW_DISSECTOR_KEY_ETH_ADDRS)) {
++			struct flow_match_eth_addrs match;
++
++			flow_rule_match_eth_addrs(rule, &match);
++			memcpy(data.eth.h_dest, match.key->dst, ETH_ALEN);
++			memcpy(data.eth.h_source, match.key->src, ETH_ALEN);
++		}
+ 	}
+ 
+ 	switch (addr_type) {
+@@ -3835,6 +4139,26 @@ static int airoha_ppe_flow_offload_replace(struct airoha_eth *eth,
+ 		return -EOPNOTSUPP;
+ 	}
+ 
++	/* The 7523 L2 bridge (L2B) hash/slot layout is not characterized and
++	 * its RX hash is not the FoE table index; keep bridge rules on the CPU
++	 * path instead of committing them at an unverified slot.
++	 */
++	if (offload_type == PPE_PKT_TYPE_BRIDGE && airoha_is(eth, 7523)) {
++		NL_SET_ERR_MSG_MOD(f->common.extack,
++				   "EN7523 L2 bridge offload is not supported");
++		return -EOPNOTSUPP;
++	}
++
++	/* x3_ipv6_offload=0 keeps IPv6_5T flows on the CPU path: reject the
++	 * rule instead of leaving it in pending_flows until destroyed.
++	 */
++	if (offload_type == PPE_PKT_TYPE_IPV6_ROUTE_5T && airoha_is(eth, 7523) &&
++	    !READ_ONCE(x3_ipv6_offload)) {
++		NL_SET_ERR_MSG_MOD(f->common.extack,
++				   "EN7523 IPv6 offload disabled (x3_ipv6_offload=0)");
++		return -EOPNOTSUPP;
++	}
++
+ 	flow_action_for_each(i, act, &rule->action) {
+ 		switch (act->id) {
+ 		case FLOW_ACTION_MANGLE:
+@@ -4248,7 +4572,6 @@ static int airoha_ppe_flow_offload_cmd(struct airoha_eth *eth,
+ static int airoha_ppe_flush_sram_entries(struct airoha_ppe *ppe)
+ {
+ 	u32 sram_num_entries;
+-	struct airoha_foe_entry *hwe = ppe->foe;
+ 	int i;
+ 
+ 	if (!!(ppe->eth->soc->ppe_version & AIROHA_FOE_V1)) {
+@@ -4282,7 +4605,12 @@ static int airoha_ppe_flush_sram_entries(struct airoha_ppe *ppe)
+ 	for (i = 0; i < sram_num_entries; i++) {
+ 		int err;
+ 
+-		memset(&hwe[i], 0, sizeof(*hwe));
++		/* Zero exactly the runtime slot (64B on EN7523, 80B elsewhere);
++		 * &hwe[i] would use the 80B union stride and overrun/overlap.
++		 */
++		memset((u8 *)ppe->foe +
++		       (size_t)i * PPE_ENTRY_SIZE_SOC(ppe->eth), 0,
++		       PPE_ENTRY_SIZE_SOC(ppe->eth));
+ 		err = airoha_ppe_foe_commit_sram_entry(ppe, i);
+ 		if (err) {
+ 			dev_err(ppe->eth->dev,
+@@ -5972,7 +6300,7 @@ static void airoha_ppe_v1_flush(struct airoha_ppe *ppe)
+ 		airoha_ppe_free_flow(flow);
+ 	}
+ 
+-	memset(ppe->foe, 0, ((size_t)PPE_DRAM_NUM_ENTRIES * PPE_ENTRY_SIZE));
++	memset(ppe->foe, 0, ((size_t)airoha_ppe_get_total_num_entries(ppe) * PPE_ENTRY_SIZE_SOC(ppe->eth)));
+ 	/* Publish the cleared table before invalidating the lookup cache. */
+ 	dma_wmb();
+ 	airoha_ppe_flush_sram_entries(ppe);
+@@ -6428,7 +6756,7 @@ int airoha_ppe_init(struct airoha_eth *eth)
+ 	INIT_HLIST_HEAD(&ppe->pending_flows);
+ 
+ 	ppe_num_entries = airoha_ppe_get_total_num_entries(ppe);
+-	foe_size = (size_t)ppe_num_entries * PPE_ENTRY_SIZE;
++	foe_size = (size_t)ppe_num_entries * PPE_ENTRY_SIZE_SOC(eth);
+ 	ppe->foe = dmam_alloc_coherent(eth->dev, foe_size, &ppe->foe_dma, GFP_KERNEL);
+ 	if (!ppe->foe)
+ 		return dev_err_probe(eth->dev, -ENOMEM,
+diff --git a/drivers/net/ethernet/airoha/airoha_ppe_debugfs.c b/drivers/net/ethernet/airoha/airoha_ppe_debugfs.c
+index 6d1fca376..b12954564 100644
+--- a/drivers/net/ethernet/airoha/airoha_ppe_debugfs.c
++++ b/drivers/net/ethernet/airoha/airoha_ppe_debugfs.c
+@@ -205,7 +205,16 @@ static int airoha_ppe_debugfs_foe_show(struct seq_file *m, void *private,
+ 		struct airoha_foe_stats64 stats = {};
+ 		unsigned char h_dest[ETH_ALEN];
+ 		struct airoha_foe_entry entry, *hwe = &entry;
+-		u32 type, state, ib2, data;
++		u32 type, state, ib2, data, smac_id = 0, pppoe_id = 0;
++		bool v6_smac_id = false;
++
++		/* EN7523: only hash 0..0x1ff (SRAM) and 0x4000..0x7fff (DDR)
++		 * are real slots; 0x200..0x3fff is unused and 0x7fff is the
++		 * invalid sentinel.
++		 */
++		if (airoha_is(ppe->eth, 7523) &&
++		    (i == 0x7fff || (i >= 0x200 && i < 0x4000)))
++			continue;
+ 
+ 		if (airoha_ppe_debugfs_read_entry(ppe, i, hwe))
+ 			continue;
+@@ -239,8 +248,19 @@ static int airoha_ppe_debugfs_foe_show(struct seq_file *m, void *private,
+ 			data = airoha_foe_ipv6_data(ppe->eth, hwe);
+ 			ib2 = airoha_foe_ipv6_ib2(ppe->eth, hwe);
+ 			l2 = airoha_foe_ipv6_l2(ppe->eth, hwe);
+-			*((__be16 *)&h_source[4]) = airoha_is(ppe->eth, 7523) ?
+-				cpu_to_be16(hwe->ipv6.en7523.l2.src_mac_lo) : 0;
++			/* 7523 64-byte IPv6 entries have no full SMAC: the
++			 * last 32 bits carry SMAC_ID[20:16]|PPPOE_ID[15:0],
++			 * which is printed separately below instead of being
++			 * shown as a misleading 00:10:00:00:00:00 MAC.
++			 */
++			*((__be16 *)&h_source[4]) = 0;
++			if (airoha_is(ppe->eth, 7523)) {
++				smac_id = FIELD_GET(AIROHA_FOE_MAC_SMAC_ID,
++						    l2->src_mac_hi);
++				pppoe_id = FIELD_GET(AIROHA_FOE_MAC_PPPOE_ID,
++						     l2->src_mac_hi);
++				v6_smac_id = true;
++			}
+ 		} else {
+ 			data = hwe->ipv4.data;
+ 			ib2 = hwe->ipv4.ib2;
+@@ -254,12 +274,18 @@ static int airoha_ppe_debugfs_foe_show(struct seq_file *m, void *private,
+ 		*((__be16 *)&h_dest[4]) = cpu_to_be16(l2->dest_mac_lo);
+ 		*((__be32 *)h_source) = cpu_to_be32(l2->src_mac_hi);
+ 
+-		seq_printf(m, " eth=%pM->%pM etype=%04x data=%08x"
++		if (v6_smac_id)
++			seq_printf(m, " eth=smac_id=%u/pppoe=%u->%pM",
++				   smac_id, pppoe_id, h_dest);
++		else
++			seq_printf(m, " eth=%pM->%pM", h_source, h_dest);
++		seq_printf(m, " etype=%04x data=%08x"
+ 			      " vlan=%d,%d ib1=%08x ib2=%08x"
+-			      " packets=%llu bytes=%llu\n",
+-			   h_source, h_dest, l2->etype, data,
++			      " packets=%llu bytes=%llu",
++			   l2->etype, data,
+ 			   l2->vlan1, l2->vlan2, hwe->ib1, ib2,
+ 			   stats.packets, stats.bytes);
++		seq_putc(m, '\n');
+ 	}
+ 
+ 	return 0;
+@@ -286,17 +312,22 @@ static int airoha_ppe_debugfs_foe_raw_show(struct seq_file *m, void *private)
+ 	for (i = 0; i < entries; i++) {
+ 		struct airoha_foe_entry raw;
+ 		u32 *words = raw.words;
++		u32 nwords = PPE_ENTRY_SIZE_SOC(ppe->eth) / sizeof(u32);
+ 		bool nonzero = false;
+ 		size_t j;
+ 		int err;
+ 
++		if (airoha_is(ppe->eth, 7523) &&
++		    (i == 0x7fff || (i >= 0x200 && i < 0x4000)))
++			continue;
++
+ 		err = airoha_ppe_debugfs_read_entry(ppe, i, &raw);
+ 		if (err) {
+ 			seq_printf(m, "%05x: read_error=%d\n", i, err);
+ 			continue;
+ 		}
+ 
+-		for (j = 0; j < AIROHA_FOE_ENTRY_WORDS; j++) {
++		for (j = 0; j < nwords; j++) {
+ 			if (words[j]) {
+ 				nonzero = true;
+ 				break;
+@@ -306,7 +337,7 @@ static int airoha_ppe_debugfs_foe_raw_show(struct seq_file *m, void *private)
+ 			continue;
+ 
+ 		seq_printf(m, "%05x:", i);
+-		for (j = 0; j < AIROHA_FOE_ENTRY_WORDS; j++)
++		for (j = 0; j < nwords; j++)
+ 			seq_printf(m, " %08x", words[j]);
+ 		seq_putc(m, '\n');
+ 	}
+@@ -448,6 +479,16 @@ static int airoha_ppe_debugfs_regs_show(struct seq_file *m, void *private)
+ 		{ "UNBIND_AGE", REG_PPE_UNBIND_AGE(0) },
+ 		{ "BND_AGE0", REG_PPE_BND_AGE0(0) },
+ 		{ "BND_AGE1", REG_PPE_BND_AGE1(0) },
++		{ "L2B", REG_PPE_L2B(0), true },
++		{ "L2B_ETYPE", PPE_L2B_ETYPE(0), true },
++		{ "ETBL0", PPE_L2B_ETYPE_IDX(0, 0), true },
++		{ "ETBL1", PPE_L2B_ETYPE_IDX(0, 2), true },
++		{ "ETBL2", PPE_L2B_ETYPE_IDX(0, 4), true },
++		{ "ETBL3", PPE_L2B_ETYPE_IDX(0, 6), true },
++		{ "ETBL4", PPE_L2B_ETYPE_IDX(0, 8), true },
++		{ "ETBL5", PPE_L2B_ETYPE_IDX(0, 10), true },
++		{ "ETBL6", PPE_L2B_ETYPE_IDX(0, 12), true },
++		{ "ETBL7", PPE_L2B_ETYPE_IDX(0, 14), true },
+ 		{ "HASH_SEED", REG_PPE_HASH_SEED(0) },
+ 		{ "DFT_CPORT", REG_PPE_DFT_CPORT_BASE(0) },
+ 		{ "TB_HASH_CFG", REG_PPE_TB_HASH_CFG(0), true },
+@@ -511,6 +552,8 @@ static int airoha_ppe_debugfs_regs_show(struct seq_file *m, void *private)
+ 		seq_printf(m, "flows=%d\n", atomic_read(&eth->flow_table.nelems));
+ 		seq_printf(m, "offload_setup_done=%u\n",
+ 			   READ_ONCE(ppe->offload_setup_done));
++		seq_printf(m, "x3_ka_dropped=%ld\n",
++			   atomic_long_read(&x3_ka_dropped));
+ 		seq_printf(m, "foe_cpu=%p\n", ppe->foe);
+ 	}
+ 

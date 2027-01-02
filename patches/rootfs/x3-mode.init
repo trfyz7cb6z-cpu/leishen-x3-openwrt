@@ -1,0 +1,16 @@
+#!/bin/sh /etc/rc.common
+# X3 M3e: 开机检查 x3-mode 待确认状态（5 分钟内未 confirm 自动回退上次配置）
+START=99
+STOP=99
+
+boot() {
+	[ -x /usr/sbin/x3-mode ] && /usr/sbin/x3-mode bootcheck
+}
+
+start() {
+	:
+}
+
+stop() {
+	:
+}

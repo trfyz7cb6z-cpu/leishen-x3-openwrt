@@ -1,0 +1,20 @@
+#!/bin/sh /etc/rc.common
+# 开机应用 IPv6 模式（/etc/x3-ipv6.mode：on|prefer4；空/非法值按 on）。
+# START=34：在 odhcpd（S35）之前执行，router prefer4 在本机 odhcpd 启动前就关好 RA。
+START=34
+STOP=10
+start() {
+	[ -x /usr/sbin/x3-ipv6 ] || return 0
+	M=$(cat /etc/x3-ipv6.mode 2>/dev/null | tr -d ' \t\r\n')
+	case "$M" in on|prefer4) ;; *) M=on ;; esac
+	/usr/sbin/x3-ipv6 "$M" >/dev/null 2>&1
+}
+# stop/shutdown only tear down the nft table; NEVER overwrite persistent mode=prefer4.
+stop() {
+	nft delete table bridge x3ipv6 >/dev/null 2>&1 || true
+	return 0
+}
+shutdown() {
+	nft delete table bridge x3ipv6 >/dev/null 2>&1 || true
+	return 0
+}

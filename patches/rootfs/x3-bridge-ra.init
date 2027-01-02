@@ -1,0 +1,7 @@
+#!/bin/sh /etc/rc.common
+# AP 桥接 RA 去竞争：在 odhcpd (S35) 启动前把本机 ra/dhcpv6 置 disabled。
+# 保留旧 overlay 升级（/etc/config/dhcp 仍是 ra=server）时，若等到 S95 才改，
+# odhcpd 会先按旧配置发出一段本机 RA，客户端可能长时间保留错误的默认路由。
+START=34
+STOP=99
+start() { [ -x /usr/sbin/x3-ipv6 ] && /usr/sbin/x3-ipv6 bridge-ra >/dev/null 2>&1; }

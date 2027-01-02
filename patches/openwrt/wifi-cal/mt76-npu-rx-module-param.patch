@@ -1,0 +1,58 @@
+--- a/mt7915/npu.c
++++ b/mt7915/npu.c
+@@ -90,6 +90,10 @@
+ };
+ 
+ /* A DBDC radio needs both channels; independent radios need one each. */
++static bool npu_rx_enabled;
++module_param_named(npu_rx, npu_rx_enabled, bool, 0444);
++MODULE_PARM_DESC(npu_rx, "Enable NPU RX offload (default 0: use normal mt76 RX path)");
++
+ static DEFINE_MUTEX(mt7915_npu_lock);
+ static unsigned long mt7915_npu_queues;
+ /* The legacy firmware exposes one BA spill pool for both channels. */
+@@ -113,7 +117,7 @@
+ 
+ bool mt7915_npu_active(struct mt7915_dev *dev)
+ {
+-	return !!dev->npu;
++	return npu_rx_enabled && !!dev->npu;
+ }
+ 
+ static int mt7915_npu_send(struct mt7915_dev *dev, unsigned int band,
+@@ -283,6 +287,8 @@
+ 
+ 	if (!priv)
+ 		return 0;
++	if (!npu_rx_enabled)
++		return 0;
+ 
+ 	for (i = 0; i < ARRAY_SIZE(priv->q); i++) {
+ 		struct mt7915_npu_queue *q = &priv->q[i];
+@@ -613,6 +619,8 @@
+ 
+ 	if (!priv)
+ 		return 0;
++	if (!npu_rx_enabled)
++		return 0;
+ 	if (priv->started)
+ 		return 0;
+ 	if (priv->retired)
+@@ -656,7 +664,7 @@
+ {
+ 	u32 packed;
+ 
+-	if (!dev->npu)
++	if (!npu_rx_enabled || !dev->npu)
+ 		return 0;
+ 	if (!wcid || wcid > MT7915_NPU_STA_MAX || tid > 7)
+ 		return 0;
+@@ -675,7 +683,7 @@
+ 
+ int mt7915_npu_sta_clear(struct mt7915_dev *dev, unsigned int band, u16 wcid)
+ {
+-	if (!dev->npu || !wcid || wcid > MT7915_NPU_STA_MAX)
++	if (!npu_rx_enabled || !dev->npu || !wcid || wcid > MT7915_NPU_STA_MAX)
+ 		return 0;
+ 
+ 	return mt7915_npu_send(dev, band, WLAN_FUNC_SET_WAIT_DEL_STA,

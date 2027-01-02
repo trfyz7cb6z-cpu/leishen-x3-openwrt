@@ -1,0 +1,563 @@
+#!/bin/sh
+# X3 组网模式与无线客户端管理 (M6 终版)
+#
+# 用法:
+#   x3-mode status | x3-mode mode
+#   x3-mode router [--wan-admin]    AP桥接 -> 路由(NAT)：lan4=WAN(192.168.1.13/24, gw 192.168.1.1)，
+#                                    br-lan=192.168.2.1/24，开 DHCP + NAT；默认 wan input=REJECT，
+#                                    --wan-admin 时允许从 WAN 侧 SSH/Web（仅测试/调试用）；
+#                                    重启后 5 分钟内需 'x3-mode confirm'，否则自动回退 AP
+#                                    （确认窗口内若再次发生重启/断电则立即回退）
+#   x3-mode ap [--force]            路由 -> AP桥接：从切换前备份(/root/x3-mode-backup.tar)恢复，
+#                                    无备份/备份损坏则写回默认 AP 配置；已是 AP 时需 --force 才恢复备份
+#   x3-mode confirm                 确认新配置正常（取消自动回退）
+#   x3-mode wwan <ssid> <key> [5g|2g] [加密]   加无线客户端 STA + wwan(dhcp) + wan zone
+#   x3-mode wwan-off                删除 STA/wwan（会重启 wpad 清理残留 STA 接口）
+#   x3-mode bootcheck               (内部) 开机检查 pending，超时自动回退
+set -e
+BACKUP=/root/x3-mode-backup.tar
+PENDING=/root/x3-mode-pending
+TIMER_PIDFILE=/var/run/x3-mode-timer.pid
+PENDING_MAX=300
+RA_SAVE=/etc/x3-ipv6.ra.save
+
+# Stable identifier of the current kernel boot (for per-boot PENDING counting).
+# /proc/sys/kernel/random/boot_id is the primary source; fall back to /proc/stat btime.
+current_boot_id() {
+	_b=$(cat /proc/sys/kernel/random/boot_id 2>/dev/null | tr -d ' \t\r\n')
+	[ -n "$_b" ] || _b=$(awk '/^btime /{print $2}' /proc/stat 2>/dev/null)
+	echo "$_b"
+}
+
+# Match both anonymous (@zone[N]) and named zone sections (uci show uses @zone[N] by default).
+zone_wan() {
+	uci show firewall 2>/dev/null | sed -n "s/^firewall\.\([^.=]*\)\.name='wan'$/\1/p" | head -1
+}
+
+br_dev() {
+	uci show network 2>/dev/null | sed -n "s/^network\.\([^.=]*\)\.name='br-lan'$/\1/p" | head -1
+}
+
+wwan_router() {
+	uci -q get network.wwan >/dev/null 2>&1 || return 1
+	[ "$(uci -q get network.wwan.defaultroute)" = "0" ] && return 1
+	return 0
+}
+
+cur_mode() {
+	if uci -q get network.wan >/dev/null 2>&1; then
+		echo router
+	elif [ "$(uci -q get network.lan.ipaddr)" = "192.168.2.1" ]; then
+		echo router
+	elif wwan_router; then
+		echo router
+	else
+		echo ap
+	fi
+}
+
+status() {
+	echo "模式:        $(cur_mode)  (pending=$([ -e "$PENDING" ] && echo yes || echo no))"
+	echo "br-lan:      $(uci -q get network.lan.ipaddr)/$(uci -q get network.lan.netmask)  gw=$(uci -q get network.lan.gateway)"
+	echo "wan:         $(uci -q get network.wan.device) $(uci -q get network.wan.proto) $(uci -q get network.wan.ipaddr) gw=$(uci -q get network.wan.gateway)"
+	echo "wwan:        $(uci -q get network.wwan.proto)   STA: $(for r in radio0 radio1; do uci -q get wireless.sta_$r.ssid; done | tr '\n' ' ')"
+	echo "wpa_supplicant ubus: $(ubus list 2>/dev/null | grep -cx wpa_supplicant)"
+	echo "guest SSID:  $(for i in guest_radio0 guest_radio1; do s=$(uci -q get wireless.$i.ssid); [ -n "$s" ] && echo -n "$s(disabled=$(uci -q get wireless.$i.disabled)) "; done)"
+	echo "wireless:    $(for i in default_radio0 default_radio1; do echo -n "$(uci -q get wireless.$i.ssid) "; done)"
+}
+
+# Validate a backup tar: full tar -t pass, complete extraction into a fresh tmp dir,
+# and required non-empty config files present.
+backup_valid() {
+	[ -f "$1" ] || return 1
+	tar -tf "$1" >/dev/null 2>&1 || return 1
+	_tmp=$(mktemp -d /tmp/x3mode-chk.XXXXXX 2>/dev/null) || return 1
+	if ! tar -C "$_tmp" -xf "$1" >/dev/null 2>&1; then
+		rm -rf "$_tmp"
+		return 1
+	fi
+	_ok=1
+	for _f in network dhcp firewall wireless; do
+		[ -s "$_tmp/etc/config/$_f" ] || _ok=0
+	done
+	rm -rf "$_tmp"
+	[ "$_ok" = 1 ]
+}
+
+# Clean any staged UCI deltas so merged UCI view matches flash after a failed switch.
+abort_uci_delta() {
+	uci -q revert network 2>/dev/null || true
+	uci -q revert dhcp 2>/dev/null || true
+	uci -q revert firewall 2>/dev/null || true
+}
+
+# Restore /etc/config from backup via per-file same-directory atomic renames.
+# X3 overlayfs runs with redirect_dir=nofollow: renaming/removing the merged
+# /etc/config directory itself falls back to EXDEV copy+unlink (non-atomic, can
+# whiteout the whole directory on power loss). Regular files inside /etc/config
+# can be atomically renamed in place, so stage every backup file as
+# /etc/config/.x3new.$$.<name> and then rename them one by one. /etc/config stays
+# visible at all times and an interrupted/power-cut restore can simply re-run.
+restore_from_backup() {
+	[ -f "$BACKUP" ] || return 1
+	_tmp=$(mktemp -d /tmp/x3restore.XXXXXX 2>/dev/null) || return 1
+	if ! tar -C "$_tmp" -xf "$BACKUP" >/dev/null 2>&1; then
+		rm -rf "$_tmp"; return 1
+	fi
+	for _f in network dhcp firewall wireless; do
+		if [ ! -s "$_tmp/etc/config/$_f" ]; then
+			rm -rf "$_tmp"; return 1
+		fi
+	done
+	# Serialize concurrent restores (manual ap + bootcheck timer). Never barge in
+	# unlocked after a timeout: if another restore still holds the lock, fail safely
+	# so the caller falls back / retries instead of corrupting the active restore.
+	_lock=/tmp/x3restore.lock
+	_got_lock=0
+	_lw=0
+	while [ "$_lw" -lt 20 ]; do
+		if mkdir "$_lock" 2>/dev/null; then
+			_got_lock=1
+			break
+		fi
+		_lw=$((_lw + 1))
+		sleep 1
+	done
+	if [ "$_got_lock" != "1" ]; then
+		rm -rf "$_tmp"
+		return 1
+	fi
+	mkdir -p /etc/config 2>/dev/null || { rm -rf "$_tmp"; rmdir "$_lock" 2>/dev/null || true; return 1; }
+	_rb_ok=1
+	# Stage all backup files inside /etc/config first (nothing visible changes yet).
+	for _src in "$_tmp/etc/config"/*; do
+		[ -f "$_src" ] || continue
+		_bn=${_src##*/}
+		cp -p "$_src" "/etc/config/.x3new.$$.$_bn" 2>/dev/null || { _rb_ok=0; break; }
+	done
+	# Critical files first, then the rest: each is a single atomic rename.
+	if [ "$_rb_ok" = 1 ]; then
+		for _bn in network dhcp firewall wireless; do
+			[ -f "/etc/config/.x3new.$$.$_bn" ] || { _rb_ok=0; break; }
+			mv -f "/etc/config/.x3new.$$.$_bn" "/etc/config/$_bn" 2>/dev/null || { _rb_ok=0; break; }
+		done
+	fi
+	if [ "$_rb_ok" = 1 ]; then
+		for _src in "$_tmp/etc/config"/*; do
+			[ -f "$_src" ] || continue
+			_bn=${_src##*/}
+			[ -f "/etc/config/.x3new.$$.$_bn" ] || continue
+			mv -f "/etc/config/.x3new.$$.$_bn" "/etc/config/$_bn" 2>/dev/null || { _rb_ok=0; break; }
+		done
+	fi
+	if [ "$_rb_ok" = 1 ]; then
+		# Remove files present in /etc/config but not in the backup (single file unlinks).
+		for _cur in /etc/config/*; do
+			[ -f "$_cur" ] || continue
+			_bn=${_cur##*/}
+			[ -e "$_tmp/etc/config/$_bn" ] || rm -f "$_cur" 2>/dev/null || true
+		done
+	fi
+	rm -f /etc/config/.x3new.* 2>/dev/null || true
+	rm -rf "$_tmp"
+	rmdir "$_lock" 2>/dev/null || true
+	if [ "$_rb_ok" = 1 ]; then
+		# Remove legacy directory-swap leftovers from older builds (flash hygiene).
+		rm -rf /etc/.config.old.* /etc/.config.new.* 2>/dev/null || true
+		# Discard uncommitted staged deltas so they cannot override restored files.
+		uci -q revert network 2>/dev/null || true
+		uci -q revert dhcp 2>/dev/null || true
+		uci -q revert firewall 2>/dev/null || true
+		sync
+		return 0
+	fi
+	# Partial stage/install: never delete /etc/config; caller may retry or fall back.
+	# Remove only OUR staged files here; stale leftovers from crashed processes are
+	# cleaned on the next successful restore while holding the lock.
+	rm -f "/etc/config/.x3new.$$".* 2>/dev/null || true
+	abort_uci_delta
+	return 1
+}
+
+# Fallback default AP bridge configuration. Every uci write and commit is checked:
+# returns non-zero on any failure (never prints a false success). On failure all
+# staged UCI deltas are reverted so the merged UCI view matches flash.
+write_default_ap() {
+	if _write_default_ap_raw; then
+		uci -q revert network 2>/dev/null || true
+		uci -q revert dhcp 2>/dev/null || true
+		uci -q revert firewall 2>/dev/null || true
+		return 0
+	fi
+	abort_uci_delta
+	return 1
+}
+
+_write_default_ap_raw() {
+	# Extreme recovery: /etc/config itself (old-build whiteout) or individual config files
+	# may be missing/empty. Recreate the dir, then seed minimal valid files (UCI refuses
+	# writes to a non-existent config file; never touches existing files).
+	mkdir -p /etc/config 2>/dev/null || return 1
+	[ -s /etc/config/network ] || printf "config interface 'loopback'\n\toption device 'lo'\n\toption proto 'static'\n\toption ipaddr '127.0.0.1'\n\toption netmask '255.0.0.0'\n" > /etc/config/network || return 1
+	[ -s /etc/config/dhcp ] || printf "config dnsmasq\n\toption domainneeded '1'\n\nconfig dhcp 'lan'\n\toption interface 'lan'\n" > /etc/config/dhcp || return 1
+	[ -s /etc/config/firewall ] || printf "config defaults\n\toption input 'REJECT'\n\toption output 'ACCEPT'\n\toption forward 'REJECT'\n\nconfig zone\n\toption name 'lan'\n\tlist network 'lan'\n\toption input 'ACCEPT'\n\toption output 'ACCEPT'\n\toption forward 'ACCEPT'\n" > /etc/config/firewall || return 1
+	_dev=$(br_dev)
+	if [ -z "$_dev" ]; then
+		if [ "$(uci -q get network.@device[0].name 2>/dev/null)" = "br-lan" ]; then
+			_dev='@device[0]'
+		else
+			# Extreme case: network config missing/partial (e.g. interrupted restore).
+			# Create a minimal br-lan bridge device so default AP can still be written.
+			uci -q delete network.br_lan 2>/dev/null || true
+			uci set network.br_lan='device' 2>/dev/null || return 1
+			uci set network.br_lan.name='br-lan' 2>/dev/null || return 1
+			uci set network.br_lan.type='bridge' 2>/dev/null || return 1
+			_dev='br_lan'
+		fi
+	fi
+	uci -q get network.lan >/dev/null 2>&1 || uci set network.lan='interface' 2>/dev/null || return 1
+	uci set network.lan.device='br-lan' 2>/dev/null || return 1
+	_z=$(zone_wan)
+	uci -q delete network.$_dev.ports 2>/dev/null || true
+	for _p in lan1 lan2 lan3 lan4; do
+		uci add_list network.$_dev.ports="$_p" 2>/dev/null || return 1
+	done
+	uci -q delete network.wan 2>/dev/null || true
+	uci set network.lan.ipaddr='192.168.1.13' 2>/dev/null || return 1
+	uci set network.lan.netmask='255.255.255.0' 2>/dev/null || return 1
+	uci set network.lan.gateway='192.168.1.1' 2>/dev/null || return 1
+	uci set network.lan.dns='192.168.1.1' 2>/dev/null || return 1
+	uci set network.lan.proto='static' 2>/dev/null || return 1
+	uci set dhcp.lan.ignore='1' 2>/dev/null || return 1
+	uci set dhcp.lan.ra='disabled' 2>/dev/null || return 1
+	uci set dhcp.lan.dhcpv6='disabled' 2>/dev/null || return 1
+	uci -q delete dhcp.lan.dhcpv4 2>/dev/null || true
+	uci set dhcp.lan.dhcpv4='server' 2>/dev/null || return 1
+	if [ -n "$_z" ]; then
+		uci set firewall.$_z.input='REJECT' 2>/dev/null || return 1
+	fi
+	uci commit network 2>/dev/null || return 1
+	uci commit dhcp 2>/dev/null || return 1
+	[ -n "$_z" ] && { uci commit firewall 2>/dev/null || return 1; }
+	return 0
+}
+
+# Apply router UCI changes. Explicit '|| return 1' on every write/commit (never relies
+# on 'set -e' inside a subshell tested with 'if !', where busybox ash disables errexit).
+apply_router_uci() {
+	_dev=$(br_dev)
+	if [ -z "$_dev" ]; then
+		if [ "$(uci -q get network.@device[0].name)" = "br-lan" ]; then
+			_dev='@device[0]'
+		else
+			return 1
+		fi
+	fi
+	_z=$(zone_wan)
+	[ -n "$_z" ] || { echo "x3-mode: 找不到 wan firewall zone，取消切换" >&2; return 1; }
+	uci -q delete network.$_dev.ports 2>/dev/null || true
+	for _p in lan1 lan2 lan3; do
+		uci add_list network.$_dev.ports="$_p" 2>/dev/null || return 1
+	done
+	uci set network.lan.ipaddr='192.168.2.1' 2>/dev/null || return 1
+	uci set network.lan.netmask='255.255.255.0' 2>/dev/null || return 1
+	uci -q delete network.lan.gateway 2>/dev/null || true
+	uci -q delete network.lan.dns 2>/dev/null || true
+	uci set network.wan=interface 2>/dev/null || return 1
+	uci set network.wan.device='lan4' 2>/dev/null || return 1
+	uci set network.wan.proto='static' 2>/dev/null || return 1
+	uci set network.wan.ipaddr='192.168.1.13' 2>/dev/null || return 1
+	uci set network.wan.netmask='255.255.255.0' 2>/dev/null || return 1
+	uci set network.wan.gateway='192.168.1.1' 2>/dev/null || return 1
+	uci set network.wan.dns='192.168.1.1' 2>/dev/null || return 1
+	uci set dhcp.lan.ignore='0' 2>/dev/null || return 1
+	uci set dhcp.lan.ra='server' 2>/dev/null || return 1
+	uci set dhcp.lan.dhcpv6='server' 2>/dev/null || return 1
+	if uci -q get network.wwan >/dev/null 2>&1; then
+		uci -q delete network.wwan.defaultroute 2>/dev/null || true
+		uci set network.wwan.metric='10' 2>/dev/null || return 1
+	fi
+	if [ "$1" = "--wan-admin" ]; then
+		uci set firewall.$_z.input='ACCEPT' 2>/dev/null || return 1
+	else
+		uci set firewall.$_z.input='REJECT' 2>/dev/null || return 1
+	fi
+	uci commit network 2>/dev/null || return 1
+	uci commit dhcp 2>/dev/null || return 1
+	uci commit firewall 2>/dev/null || return 1
+	return 0
+}
+
+kill_pending_timer() {
+	_tp=$(cat "$TIMER_PIDFILE" 2>/dev/null | tr -d ' \t\r\n')
+	case "$_tp" in ''|*[!0-9]*) ;; *)
+		if [ -d "/proc/$_tp" ] && tr '\0' ' ' < "/proc/$_tp/cmdline" 2>/dev/null | grep -q 'x3-mode'; then
+			kill "$_tp" 2>/dev/null || true
+		fi
+	;; esac
+	rm -f "$TIMER_PIDFILE"
+}
+
+# Write a fresh PENDING marker with a unique nonce and reboot-counter (0).
+make_pending() {
+	_nonce=$(cat /proc/sys/kernel/random/uuid 2>/dev/null || echo "$$.$(date +%s)")
+	_bid=$(current_boot_id)
+	umask 077
+	printf '%s\n0\n%s\n' "$_nonce" "$_bid" > "$PENDING.tmp.$$" && mv -f "$PENDING.tmp.$$" "$PENDING" || { rm -f "$PENDING.tmp.$$" 2>/dev/null || true; return 1; }
+	chmod 600 "$PENDING" 2>/dev/null || true
+	return 0
+}
+
+do_router() {
+	[ "$(cur_mode)" = "router" ] && { echo "已是路由模式"; exit 0; }
+	umask 077
+	if ! tar -C / -cf "$BACKUP.tmp" etc/config 2>/dev/null || ! backup_valid "$BACKUP.tmp"; then
+		rm -f "$BACKUP.tmp"
+		echo "x3-mode: 备份 /etc/config 失败（空间不足/损坏？），未做任何修改" >&2
+		exit 1
+	fi
+	mv -f "$BACKUP.tmp" "$BACKUP"
+	chmod 600 "$BACKUP" 2>/dev/null || true
+	# Mark pending BEFORE touching UCI.
+	if ! make_pending; then
+		echo "x3-mode: 写 PENDING 失败，取消切换" >&2
+		exit 1
+	fi
+	if ! apply_router_uci "$1"; then
+		echo "x3-mode: 写入路由配置失败，正在从备份恢复原配置..." >&2
+		logger -p daemon.err -t x3-mode "router switch failed during UCI apply; restoring previous config"
+		if restore_from_backup; then
+			rm -f "$PENDING"
+			echo "已回滚到切换前配置（未重启）" >&2
+		else
+			# Keep PENDING so the next boot's bootcheck reverts automatically.
+			logger -p daemon.err -t x3-mode "restore from backup failed after failed switch; PENDING kept for bootcheck"
+			echo "警告：备份恢复失败，已保留 PENDING，重启后将由自动回退处理" >&2
+			# Never leave partial router UCI deltas staged in /tmp/.uci.
+			abort_uci_delta
+		fi
+		exit 1
+	fi
+	# Router mode enables local RA server: keep /etc/x3-ipv6.mode consistent and drop stale RA_SAVE.
+	rm -f "$RA_SAVE"
+	printf 'on\n' > /etc/x3-ipv6.mode.tmp 2>/dev/null && mv -f /etc/x3-ipv6.mode.tmp /etc/x3-ipv6.mode || true
+	sync
+	echo "已切换到路由模式：lan1-3 + br-lan 192.168.2.1/24 (DHCP/NAT)；lan4=WAN 192.168.1.13/24 gw 192.168.1.1"
+	if [ "$1" = "--wan-admin" ]; then
+		echo "注意: --wan-admin 允许从 WAN 侧访问管理面（仅测试用，事后请 x3-mode ap 切回）"
+	fi
+	echo "重启后 5 分钟内执行 'x3-mode confirm' 确认，否则自动回退到 AP 桥接（窗口内若再次断电/重启则立即回退）。正在重启..."
+	sync; reboot
+}
+
+do_ap() {
+	_force="$1"
+	if [ "$(cur_mode)" = "ap" ] && [ "$_force" != "--force" ]; then
+		echo "已是 AP 桥接模式（如确需恢复备份: x3-mode ap --force）"
+		exit 0
+	fi
+	if [ -f "$BACKUP" ] && restore_from_backup; then
+		rm -f "$PENDING"
+		echo "已从备份恢复 AP 桥接配置"
+	elif write_default_ap; then
+		rm -f "$PENDING"
+		if [ -f "$BACKUP" ]; then echo "备份损坏或不可用，已写回默认 AP 桥接配置"; else echo "已写回默认 AP 桥接配置"; fi
+	else
+		# Restore failed AND default fallback failed: never reboot into unknown config,
+		# never delete PENDING blindly (if PENDING exists bootcheck can retry on next boot).
+		logger -p daemon.err -t x3-mode "do_ap failed: backup restore and default AP write both failed; not rebooting"
+		echo "x3-mode: 恢复 AP 配置失败（备份不可用且默认配置写入失败），未重启，保留现配置" >&2
+		exit 1
+	fi
+	sync; reboot
+}
+
+do_wwan() {
+	ssid="$1"; key="$2"; band="${3:-5g}"; enc="${4:-psk2}"
+	if [ -z "$ssid" ] || [ -z "$key" ]; then
+		echo "用法: x3-mode wwan <ssid> <key> [5g|2g] [加密: psk2|sae-mixed|...]" >&2
+		exit 1
+	fi
+	if [ "$band" = "2g" ]; then radio=radio0; else radio=radio1; fi
+	sec="sta_${radio}"
+	had_sta=0
+	for r in radio0 radio1; do
+		if uci -q get wireless.sta_$r >/dev/null 2>&1; then had_sta=1; fi
+		uci -q delete wireless.sta_$r || true
+	done
+	uci set wireless.$sec=wifi-iface
+	uci set wireless.$sec.device="$radio"
+	uci set wireless.$sec.network='wwan'
+	uci set wireless.$sec.mode='sta'
+	uci set wireless.$sec.ssid="$ssid"
+	uci set wireless.$sec.encryption="$enc"
+	uci set wireless.$sec.key="$key"
+	uci set wireless.$sec.disabled='0'
+	uci set network.wwan=interface
+	uci set network.wwan.proto='dhcp'
+	if [ "$(cur_mode)" = "router" ]; then
+		uci -q delete network.wwan.defaultroute || true
+		uci set network.wwan.metric='10'
+	else
+		uci -q delete network.wwan.metric || true
+		uci set network.wwan.defaultroute='0'
+	fi
+	z=$(zone_wan)
+	if [ -n "$z" ]; then
+		present=0
+		for n in $(uci -q get firewall.$z.network); do [ "$n" = "wwan" ] && present=1; done
+		[ "$present" = "1" ] || uci add_list firewall.$z.network='wwan'
+	fi
+	uci commit wireless
+	uci commit network
+	uci commit firewall
+	if [ "$had_sta" = "1" ]; then
+		/etc/init.d/wpad restart >/dev/null 2>&1 || true
+	fi
+	/sbin/wifi reload >/dev/null 2>&1 || true
+	echo "已配置 STA: $sec -> SSID '$ssid' ($band, $enc)，wwan=dhcp 并加入 wan zone（已触发 wifi reload）"
+	echo "提示: AP+STA 同射频时 AP 信道需与上游一致（radio 的 channel/htmode 要与上游匹配）。"
+}
+
+do_wwan_off() {
+	for r in radio0 radio1; do uci -q delete wireless.sta_$r || true; done
+	uci -q delete network.wwan || true
+	z=$(zone_wan)
+	if [ -n "$z" ]; then
+		new=""
+		for n in $(uci -q get firewall.$z.network); do
+			[ "$n" = "wwan" ] || new="$new $n"
+		done
+		uci -q delete firewall.$z.network || true
+		for n in $new; do uci add_list firewall.$z.network="$n"; done
+	fi
+	uci commit wireless
+	uci commit network
+	uci commit firewall
+	/sbin/wifi reload >/dev/null 2>&1 || true
+	/etc/init.d/wpad restart >/dev/null 2>&1 || true
+	echo "已删除 STA/wwan（已 reload wifi 并重启 wpad 清理残留 STA 接口）"
+}
+
+# Revert to AP (restore backup or write default) and reboot.
+# Removes PENDING only AFTER the target config is safely in place. On total failure
+# keeps PENDING and exits non-zero WITHOUT rebooting.
+revert_to_ap_and_reboot() {
+	if [ -f "$BACKUP" ] && restore_from_backup; then
+		rm -f "$PENDING"
+		sync; reboot
+		return 0
+	fi
+	logger -t x3-mode "backup invalid/unavailable at revert; trying default AP config"
+	if write_default_ap; then
+		rm -f "$PENDING"
+		sync; reboot
+		return 0
+	fi
+	logger -p daemon.err -t x3-mode "default AP write also failed at revert; keeping config and PENDING (no reboot)"
+	exit 1
+}
+
+bootcheck() {
+	[ -e "$PENDING" ] || exit 0
+	_bid=$(current_boot_id)
+	# Persistent per-boot dedup: PENDING line 3 stores the boot_id of the boot that
+	# already incremented 'seen'. A second bootcheck in the same kernel boot must
+	# neither increment seen again nor start another timer (otherwise repeated
+	# manual/init calls would fake a "second boot" and revert without any reboot).
+	# Serialize concurrent bootchecks with an atomic mkdir lock under /tmp.
+	_lock=/tmp/x3-bootcheck.lock
+	_lw=0
+	while ! mkdir "$_lock" 2>/dev/null; do
+		_lw=$((_lw + 1))
+		[ "$_lw" -ge 5 ] && exit 0
+		sleep 1
+	done
+	# Re-check AFTER taking the lock: 'confirm' may have deleted PENDING while we were
+	# waiting for the lock. Never recreate a pending marker from an empty read, and
+	# never arm a timer with an empty nonce (it could never be cancelled by nonce match).
+	if [ ! -e "$PENDING" ]; then
+		rmdir "$_lock" 2>/dev/null || true
+		exit 0
+	fi
+	_seen=$(sed -n '2p' "$PENDING" 2>/dev/null | tr -d ' \t\r\n')
+	_sbid=$(sed -n '3p' "$PENDING" 2>/dev/null | tr -d ' \t\r\n')
+	_nonce=$(sed -n '1p' "$PENDING" 2>/dev/null | tr -d ' \t\r\n')
+	if [ -z "$_nonce" ]; then
+		rmdir "$_lock" 2>/dev/null || true
+		exit 0
+	fi
+	case "$_seen" in ''|*[!0-9]*) _seen=0;; esac
+	if [ -n "$_bid" ] && [ -n "$_sbid" ] && [ "$_sbid" = "$_bid" ]; then
+		rmdir "$_lock" 2>/dev/null || true
+		exit 0
+	fi
+	_seen=$((_seen + 1))
+	umask 077
+	# Persist seen+boot_id; if the storage write fails (flash full), log it but
+	# STILL arm the timer with the in-memory seen value (never silently skip the
+	# 300s safety net).
+	if ! { printf '%s\n%s\n%s\n' "$_nonce" "$_seen" "$_bid" > "$PENDING.tmp.$$" 2>/dev/null && mv -f "$PENDING.tmp.$$" "$PENDING" 2>/dev/null; }; then
+		logger -p daemon.err -t x3-mode "warning: could not persist PENDING seen/boot_id; timer still armed (seen=$_seen)"
+		rm -f "$PENDING.tmp.$$" 2>/dev/null || true
+	fi
+	rmdir "$_lock" 2>/dev/null || true
+	mkdir -p /var/run 2>/dev/null || true
+	# Timer body runs in background; the pidfile is written OUTSIDE the subshell
+	# with $! because in busybox ash '$$' inside a subshell is the parent (root)
+	# shell PID, which exits immediately and could never be killed by confirm.
+	(
+		trap '' HUP
+		if [ "$_seen" -ge 2 ]; then
+			# A second boot (or power cycle) happened within the 5-minute confirm window:
+			# revert after a short grace period, still honoring PENDING/nonce guards so
+			# 'confirm' during these 5 seconds really cancels the revert.
+			logger -t x3-mode "another reboot while mode unconfirmed; reverting immediately"
+			sleep 5
+			[ -e "$PENDING" ] || exit 0
+			_cur=$(sed -n '1p' "$PENDING" 2>/dev/null | tr -d ' \t\r\n')
+			if [ -n "$_nonce" ] && [ "$_cur" != "$_nonce" ]; then
+				exit 0
+			fi
+			revert_to_ap_and_reboot
+		else
+			# Up to PENDING_MAX seconds of monotonic sleep (immune to wall-clock RTC/NTP jumps),
+			# checking every 5s that PENDING still exists with the same nonce.
+			_n=0
+			while [ "$_n" -lt 60 ]; do
+				sleep 5
+				[ -e "$PENDING" ] || exit 0
+				_cur=$(sed -n '1p' "$PENDING" 2>/dev/null | tr -d ' \t\r\n')
+				if [ -n "$_nonce" ] && [ "$_cur" != "$_nonce" ]; then
+					exit 0
+				fi
+				_n=$((_n + 1))
+			done
+			if [ -e "$PENDING" ]; then
+				_cur=$(sed -n '1p' "$PENDING" 2>/dev/null | tr -d ' \t\r\n')
+				if [ -z "$_nonce" ] || [ "$_cur" = "$_nonce" ]; then
+					logger -t x3-mode "new mode not confirmed within 5 min; reverting"
+					revert_to_ap_and_reboot
+				fi
+			fi
+		fi
+	) >/dev/null 2>&1 &
+	_tpid=$!
+	echo "$_tpid" > "$TIMER_PIDFILE" 2>/dev/null || true
+}
+
+case "$1" in
+	status) status ;;
+	mode) cur_mode ;;
+	router) shift; do_router "$@" ;;
+	ap) shift; do_ap "$@" ;;
+	confirm)
+		kill_pending_timer
+		rm -f "$PENDING"
+		echo "已确认（取消自动回退）"
+	;;
+	wwan) shift; do_wwan "$@" ;;
+	wwan-off) do_wwan_off ;;
+	bootcheck) bootcheck ;;
+	*) awk 'NR>1 && /^#/ { sub(/^# ?/, ""); print; next } NR>1 { exit }' "$0"; exit 1 ;;
+esac

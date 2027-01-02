@@ -1,0 +1,21 @@
+#!/bin/bash
+# Build the X3 fork tree in a private mount namespace where the tree is visible
+# at /tmp/m3/openwrt (no "@" in the path: autoconf's generated autom4te/perl
+# scripts break on "workspace" inside double-quoted strings).
+# NOTE: the data still lives on <vol1> (60G free); /tmp/m3 is only a bind mount,
+# so nothing is stored on /tmp's 4.9G filesystem.
+# Inside the userns we are "root" mapped to uid 1000; GNU tar's attempt to
+# restore archive uid 1000 fails (uid 1000 is unmapped), so force system tar
+# with --no-same-owner via the TAR make variable (rules.mk: TAR:=tar).
+cd <workspace>/m3-work
+exec unshare -rm --propagation private bash -c '
+  mkdir -p /tmp/m3
+  mount --bind <workspace>/m3-work /tmp/m3
+  cd /tmp/m3/openwrt || exit 90
+  source "$(dirname "$0")/env.sh"   # 先 cp env.sh.example env.sh 并改好路径
+  echo "START $(date -Is) TOPDIR=$(pwd) jobs=3 arg=$*"
+  make -j3 TAR="/usr/bin/tar --no-same-owner" "$@"
+  rc=$?
+  echo "BUILD_RC=$rc $(date -Is)"
+  exit $rc
+' bash "$@"

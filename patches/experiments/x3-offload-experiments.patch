@@ -1,0 +1,170 @@
+diff --git a/drivers/net/ethernet/airoha/airoha_eth.c b/drivers/net/ethernet/airoha/airoha_eth.c
+index 6cd996dda..93a51dfb6 100644
+--- a/drivers/net/ethernet/airoha/airoha_eth.c
++++ b/drivers/net/ethernet/airoha/airoha_eth.c
+@@ -633,9 +633,10 @@ void airoha_qdma_setup(struct airoha_qdma *qdma, struct airoha_eth *eth,
+ 	qdma->id = id;
+ 	qdma->num_channels = num_channels;
+ 
+-	if (airoha_is(eth, 751627, 7528)) {
++	if (airoha_is(eth, 751627, 7528, 7523)) {
+ 		/* Coalesce up to 16 RX frames or 80 us (4 * 20 us) on RX0/RX1
+-		 * by default.
++		 * by default (EN7523 non-shared path programs per-ring RX
++		 * delay interrupt registers).
+ 		 */
+ 		qdma->rx_coal_frames = 16;
+ 		qdma->rx_coal_ticks = 4;
+@@ -2624,6 +2625,15 @@ static int airoha_qdma_rx_process(struct airoha_queue *q, int budget)
+ 			 FIELD_GET(EN7523_QDMA_ETH_RXMSG_CRSN_MASK, msg1) :
+ 			 FIELD_GET(AIROHA_RXD4_PPE_CPU_REASON, msg1);
+ 
++		if (airoha_is(eth, 7523) && q->skb) {
++			u8 *d = q->skb->data;
++			pr_info_ratelimited("x3rx: q=%u hash=%u reason=%#x len=%u macoff=%d d=%02x:%02x:%02x:%02x:%02x:%02x>%02x:%02x:%02x:%02x:%02x:%02x\n",
++					    q->qdma->id, hash, reason, q->skb->len,
++					    (int)((u8 *)skb_mac_header(q->skb) - (u8 *)q->skb->head),
++					    d[0], d[1], d[2], d[3], d[4], d[5],
++					    d[6], d[7], d[8], d[9], d[10], d[11]);
++		}
++
+ 		if (airoha_qdma_foe_entry_is_valid(eth, hash))
+ 			skb_set_hash(q->skb, jhash_1word(hash, 0),
+ 				     PKT_HASH_TYPE_L4);
+diff --git a/drivers/net/ethernet/airoha/airoha_ppe.c b/drivers/net/ethernet/airoha/airoha_ppe.c
+index 89b4611e1..1d2557029 100644
+--- a/drivers/net/ethernet/airoha/airoha_ppe.c
++++ b/drivers/net/ethernet/airoha/airoha_ppe.c
+@@ -23,6 +23,9 @@
+ #include <net/inet6_hashtables.h>
+ #include <net/ipv6.h>
+ #include <net/netlink.h>
++
++/* x3 experiment knob: bit0 commit L4 at sw-hash slot, bit1 commit L2 at sw-hash slot */
++u32 airoha_ppe_x3test;
+ #include <net/pkt_cls.h>
+ #include <net/route.h>
+ #include <net/sch_generic.h>
+@@ -2814,7 +2817,16 @@ airoha_ppe_foe_commit_subflow_entry(struct airoha_ppe *ppe,
+ 	f->type = FLOW_TYPE_L2_SUBFLOW;
+ 	f->hash = sw_idx;
+ 
+-	hwe.ib1 = (hwe.ib1 & mask) | (e->data.ib1 & ~mask);
++	if (e->type == FLOW_TYPE_L2) {
++		/* Bind the prepared L2 bridge entry as-is: the hardware-learned
++		 * slot can carry an unrelated packet type (e.g. IPv4 5T) and
++		 * zero/foreign key fields which must not leak into the bridge
++		 * entry, otherwise the hardware never matches it.
++		 */
++		memcpy(&hwe, &e->data, sizeof(hwe));
++	} else {
++		hwe.ib1 = (hwe.ib1 & mask) | (e->data.ib1 & ~mask);
++	}
+ 
+ 	type = FIELD_GET(AIROHA_FOE_IB1_BIND_PACKET_TYPE, hwe.ib1);
+ 	if (type >= PPE_PKT_TYPE_IPV6_ROUTE_3T) {
+@@ -2845,6 +2857,7 @@ airoha_ppe_foe_commit_subflow_entry(struct airoha_ppe *ppe,
+ 		hwe.bridge.data = e->data.bridge.data;
+ 	else
+ 		hwe.ipv4.data = e->data.bridge.data;
++	pr_info_ratelimited("x3l2dbg: subflow commit sw=%u\n", sw_idx);
+ 	airoha_ppe_foe_commit_entry(ppe, &hwe, sw_idx, rx_wlan);
+ 
+ 	return 0;
+@@ -3498,21 +3511,48 @@ static void airoha_ppe_foe_insert_entry(struct airoha_ppe *ppe,
+ 		 */
+ 		e = airoha_ppe_find_pending_flow_by_skb(ppe, skb, gem);
+ 		if (e) {
++			u32 swh = airoha_ppe_foe_get_entry_hash(ppe, &e->data);
++			u32 cidx = (airoha_ppe_x3test & 1) ? swh : sw_idx;
+ 			int err;
+ 
++			pr_info_ratelimited("x3dbg: l4match rep=%u swh=%u use=%u\n",
++					    sw_idx, swh, cidx);
+ 			err = airoha_ppe_vlan_prepare(ppe, e, skb, gem, &e->data);
+ 			if (!err)
+ 				err = airoha_ppe_foe_commit_entry(ppe, &e->data,
+-								  sw_idx, rx_wlan);
++								  cidx, rx_wlan);
+ 			if (!err) {
+ 				hlist_del_init(&e->list);
+ 				hlist_add_head(&e->list,
+-					       &ppe->foe_flow[sw_idx]);
+-				e->hash = sw_idx;
++					       &ppe->foe_flow[cidx]);
++				e->hash = cidx;
+ 			}
+ 		}
+ 
+-		if (e || !airoha_is(ppe->eth, 7552))
++		if (e)
++			goto unlock;
++		if (airoha_is(ppe->eth, 7523)) {
++			/* EN7523: bind L2 bridge flows from the first frame the CPU
++			 * handles (FOE_UNHIT / HIT_UNBIND); the legacy hash path below
++			 * only exists for the 7552 FoE-v1 layout.
++			 */
++			pr_info_ratelimited("x3dbg: l2key src=%pM dst=%pM\n",
++					    eth_hdr(skb)->h_source, eth_hdr(skb)->h_dest);
++			airoha_ppe_foe_set_bridge_addrs(&br, eth_hdr(skb));
++			e = rhashtable_lookup_fast(&ppe->l2_flows, &br,
++						   airoha_l2_flow_table_params);
++			if (e) {
++				u32 swh = airoha_ppe_foe_get_entry_hash(ppe, &e->data);
++				u32 cidx = (airoha_ppe_x3test & 2) ? swh : sw_idx;
++
++				pr_info_ratelimited("x3dbg: l2match rep=%u swh=%u use=%u\n",
++						    sw_idx, swh, cidx);
++				if (!airoha_ppe_vlan_prepare(ppe, e, skb, gem, &e->data))
++					airoha_ppe_foe_commit_subflow_entry(ppe, e, cidx, rx_wlan);
++			}
++			goto unlock;
++		}
++		if (!airoha_is(ppe->eth, 7552))
+ 			goto unlock;
+ 	}
+ 
+@@ -3794,6 +3834,14 @@ static int airoha_ppe_flow_offload_replace(struct airoha_eth *eth,
+ 			flow_rule_match_ip(rule, &match);
+ 			dsfield = match.key->tos;
+ 		}
++
++		if (flow_rule_match_key(rule, FLOW_DISSECTOR_KEY_ETH_ADDRS)) {
++			struct flow_match_eth_addrs match;
++
++			flow_rule_match_eth_addrs(rule, &match);
++			memcpy(data.eth.h_dest, match.key->dst, ETH_ALEN);
++			memcpy(data.eth.h_source, match.key->src, ETH_ALEN);
++		}
+ 	}
+ 
+ 	switch (addr_type) {
+@@ -4454,6 +4502,7 @@ static void airoha_ppe_check_skb_gem(struct airoha_ppe_dev *dev, struct sk_buff
+ 		return;
+ 
+ 	ppe->foe_check_time[sw_idx] = now;
++	pr_info_ratelimited("x3dbg: chk sw=%u\n", sw_idx);
+ 	airoha_ppe_foe_insert_entry(ppe, skb, sw_idx, rx_wlan, gem);
+ }
+ 
+diff --git a/drivers/net/ethernet/airoha/airoha_ppe_debugfs.c b/drivers/net/ethernet/airoha/airoha_ppe_debugfs.c
+index 6d1fca376..738769a53 100644
+--- a/drivers/net/ethernet/airoha/airoha_ppe_debugfs.c
++++ b/drivers/net/ethernet/airoha/airoha_ppe_debugfs.c
+@@ -9,6 +9,8 @@
+ #include "airoha_eth.h"
+ #include "airoha_regs.h"
+ 
++extern u32 airoha_ppe_x3test;
++
+ static const char *const airoha_ppe_debugfs_type_str[] = {
+ 	[PPE_PKT_TYPE_IPV4_HNAPT] = "IPv4 5T",
+ 	[PPE_PKT_TYPE_IPV4_ROUTE] = "IPv4 3T",
+@@ -601,6 +603,7 @@ int airoha_ppe_debugfs_init(struct airoha_ppe *ppe)
+ 			    &airoha_ppe_debugfs_regs_fops);
+ 	debugfs_create_file("whnat", 0444, dir, priv,
+ 			    &airoha_ppe_debugfs_whnat_fops);
++	debugfs_create_u32("x3test", 0644, dir, &airoha_ppe_x3test);
+ 
+ 	return 0;
+ }

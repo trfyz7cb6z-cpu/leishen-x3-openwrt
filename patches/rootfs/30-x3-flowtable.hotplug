@@ -1,0 +1,27 @@
+#!/bin/sh
+# fw4 builds the hw-offload flowtable from bridge lower devices at load time.
+# Only primary AP interfaces (phy*-ap[0-9]*) trigger a delayed single reload;
+# STA interfaces (phy*-ap*.sta*) are explicitly excluded.
+[ "$ACTION" = add ] || exit 0
+case "$INTERFACE" in
+	phy*-ap*.sta*) exit 0 ;;
+	phy*-ap[0-9]*) ;;
+	*) exit 0 ;;
+esac
+LOCK=/tmp/x3-flowtable.lock
+if ! mkdir "$LOCK" 2>/dev/null; then
+	# Clear a stale lock directory older than 2 minutes (left behind if killed hard).
+	if find "$LOCK" -maxdepth 0 -mmin +2 2>/dev/null | grep -q .; then
+		rmdir "$LOCK" 2>/dev/null || true
+		mkdir "$LOCK" 2>/dev/null || exit 0
+	else
+		exit 0
+	fi
+fi
+(
+	trap 'rmdir "'"$LOCK"'" 2>/dev/null' EXIT
+	trap 'exit 0' HUP TERM
+	sleep 15
+	/etc/init.d/firewall reload
+) >/dev/null 2>&1 &
+exit 0

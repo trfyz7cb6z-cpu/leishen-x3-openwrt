@@ -1,0 +1,721 @@
+# M3 X3 port changes against sirherobrine23/openwrt airoha @ ae8dff00c57231f21a2df6e3e84d656d7223b702
+# (pristine = src/openwrt-airoha.tar.gz, GitHub mirror of the fork branch)
+# Generated 2026-12-31T00:17:21+08:00 by m3-port
+diff -ruN src/openwrt-pristine/target/linux/airoha/Makefile openwrt/target/linux/airoha/Makefile
+--- src/openwrt-pristine/target/linux/airoha/Makefile	2026-12-30 19:38:52.000000000 +0800
++++ openwrt/target/linux/airoha/Makefile	2026-12-30 21:54:22.326549985 +0800
+@@ -12,7 +12,6 @@
+ 
+ include $(INCLUDE_DIR)/target.mk
+ DEFAULT_PACKAGES += \
+-	kmod-leds-gpio kmod-gpio-button-hotplug nand-utils \
+-	xpon-agent
++	kmod-leds-gpio kmod-gpio-button-hotplug nand-utils
+ 
+ $(eval $(call BuildTarget))
+diff -ruN src/openwrt-pristine/target/linux/airoha/dts/en7523-sr3101fa.dts openwrt/target/linux/airoha/dts/en7523-sr3101fa.dts
+--- src/openwrt-pristine/target/linux/airoha/dts/en7523-sr3101fa.dts	1970-01-01 08:00:00.000000000 +0800
++++ openwrt/target/linux/airoha/dts/en7523-sr3101fa.dts	2026-12-31 00:16:50.080383334 +0800
+@@ -0,0 +1,276 @@
++// SPDX-License-Identifier: (GPL-2.0-only OR BSD-2-Clause)
++/*
++ * Leishen X3 (FiberHome SR3101FA_R1A) -- Airoha EN7523 (EN7562CT)
++ * 2x Cortex-A53 (AArch32), 512 MB RAM, 128 MB SPI-NAND, 4x GbE (internal
++ * MT7530-compatible switch, PHY 9..12, LAN4 is the uplink), MT7916 on PCIe
++ * (14c3:7906 primary on pcie0 + 14c3:790a hif2 on pcie1), 2.4/5 GHz radios.
++ *
++ * X3-specific facts (validated with M1/M2 on the real device):
++ *  - bootloader (ATF + EcoNet tcboot) loads the FIT kernel at 0x80088000
++ *    => TEXT_OFFSET = 0x88000 (kernel-git commit 90c10c1bc: arch/arm/Makefile
++ *    textofs-$(CONFIG_ARCH_AIROHA); the patches-6.18/100-... patch is the
++ *    equivalent tarball-build documentation, git-clone builds apply no
++ *    target patches) and FIT load/entry = 0x80088000
++ *    (target/linux/airoha/image/Makefile).  CONFIG_PHYS_OFFSET
++ *    must be 0x80000000 (not the fork default 0x80200000) so that
++ *    _text physical = 0x80000000 + 0x88000 = 0x80088000 and the 2 MiB
++ *    alignment check in head.S/phys2virt.S passes.
++ *  - U-Boot builds its own cmdline with root=/dev/mtdblock9 and
++ *    rootfstype=squashfs; CONFIG_CMDLINE_FROM_BOOTLOADER=y means this DTS
++ *    bootargs is only a fallback.  No UBI/FIT root on X3.
++ *  - NAND layout EXACTLY as stock /proc/mtd so that U-Boot's
++ *    root=/dev/mtdblock9 is RootfsB_Data @ 0x29000cc (OpenWrt rootfs lives
++ *    in slot B; slot A stock stays untouched).  rootfs_data is carved from
++ *    the unused tail of RootfsB (0x3000000..0x4500000) for the persistent
++ *    JFFS2 overlay; fstools mount_root finds it by the "rootfs_data" name.
++ *  - LAN ports (stock eth0..eth3) MACs from /fhdata/factory_conf:
++ *    eth0/brmac=f0:11:22:33:44:50, eth1=f0:11:22:33:44:51,
++ *    eth2=f0:11:22:33:44:52, eth3=f0:11:22:33:44:53.  WiFi BSSIDs are
++ *    pinned in /etc/config/wireless (f0:11:22:33:44:60 / :38).
++ *  - MT7916 WED/NPU binding: mt7915_npu_init() reads "airoha,npu" and
++ *    "airoha,eth" from the *primary* PCIe device's OF node (14c3:7906).
++ *    On X3 that device is 0000:01:00.0 = bus 1 dev 0 behind pcie0's root
++ *    port 0000:00:00.0, hence the mt7915@0,0 node under &pcie0_slot0.
++ *    The 14c3:790a function (0001:01:00.0 behind pcie1's root port
++ *    0001:00:01.0) is handled as hif2 by mt7915e_hif and needs no node.
++ *  - UART: the fork uses the custom 8250_en7523 driver (PORT_AIROHA) which
++ *    derives 115200 from the 20 MHz crystal via XINCLKDR/XYD, so the dtsi
++ *    clock-frequency = <20000000> is correct here (do NOT copy the M1
++ *    ns16550 1843200 value; that was for the mainline M1 tree only).
++ */
++/dts-v1/;
++
++/* ATF + tcboot at start of DRAM; kernel text at 0x80088000 */
++/memreserve/ 0x80000000 0x88000;
++
++#include "en7523.dtsi"
++
++/ {
++	model = "Leishen X3 (SR3101FA)";
++	compatible = "leishen,sr3101fa", "airoha,en7523";
++
++	aliases {
++		serial0 = &uart1;
++	};
++
++	chosen {
++		bootargs = "console=ttyS0,115200n8 earlycon root=/dev/mtdblock9 rootfstype=squashfs";
++		stdout-path = "serial0:115200n8";
++		linux,usable-memory-range = <0x80088000 0x1ff78000>;
++	};
++
++	memory@80000000 {
++		device_type = "memory";
++		reg = <0x80000000 0x20000000>;
++	};
++};
++
++/*
++ * Serial console (UART1, 115200 8N1).  The fork's 8250_en7523 driver sets
++ * XINCLKDR/XYD from the 20 MHz crystal; keep the dtsi clock-frequency.
++ */
++&uart1 {
++	status = "okay";
++};
++
++/*
++ * NPU (OpenNPU v8.0.0 KITE firmware; see the airoha-en7523-kite-npu-firmware
++ * package).  The driver matches "airoha,en7523-npu" (fork dtsi value) and
++ * gets the memory regions / interrupts / scu from the dtsi node.
++ */
++&npu {
++	status = "okay";
++
++	firmware-names = "rv32", "data";
++	firmware-name = "airoha/en7523_kite_npu_rv32.bin",
++			"airoha/en7523_kite_npu_data.bin";
++};
++
++/*
++ * Internal Ethernet: FE + QDMA0/1 + GDMP + xmac + GDM1 (to internal switch).
++ * The dtsi node carries regs, resets, interrupts, qdma memory regions,
++ * airoha,npu = <&npu>, airoha,wed = <&wed0>, <&wed1> and airoha,scu.
++ * Only gdm1 is needed (X3 has no PON/GDM2/GDM3/DSL).
++ */
++&eth {
++	status = "okay";
++};
++
++&gdm1 {
++	status = "okay";
++	mac-address = [f0 11 22 33 44 50];
++};
++
++/*
++ * MT7530-compatible internal switch: 4 user ports (PHY 9..12) + CPU port 6
++ * (to gdm1).  X3 has no dedicated WAN port: LAN4 is the uplink and stays a
++ * plain bridge port (02_network puts lan1..lan4 into br-lan).
++ */
++&switch {
++	status = "okay";
++};
++
++&gsw_port1 {
++	label = "lan1";
++	status = "okay";
++	mac-address = [f0 11 22 33 44 50];
++};
++
++&gsw_port2 {
++	label = "lan2";
++	status = "okay";
++	mac-address = [f0 11 22 33 44 51];
++};
++
++&gsw_port3 {
++	label = "lan3";
++	status = "okay";
++	mac-address = [f0 11 22 33 44 52];
++};
++
++&gsw_port4 {
++	label = "lan4";
++	status = "okay";
++	mac-address = [f0 11 22 33 44 53];
++};
++
++&gsw_port6 {
++	mac-address = [f0 11 22 33 44 50];
++};
++
++&gsw_phy1 {
++	status = "okay";
++};
++
++&gsw_phy2 {
++	status = "okay";
++};
++
++&gsw_phy3 {
++	status = "okay";
++};
++
++&gsw_phy4 {
++	status = "okay";
++};
++
++/*
++ * PCIe: MT7916 primary (14c3:7906) on pcie0, hif2 (14c3:790a) on pcie1.
++ * The primary PCIe device needs the airoha,npu / airoha,eth phandles for
++ * WED + NPU receive offload (see mt7915_npu_init()).
++ */
++&pcie0 {
++	status = "okay";
++};
++
++&pcie1 {
++	status = "okay";
++};
++
++&pcie0_slot0 {
++	mt7915@0,0 {
++		reg = <0x0000 0 0 0 0>;
++		#address-cells = <1>;
++		#size-cells = <0>;
++
++		airoha,npu = <&npu>;
++		airoha,eth = <&eth>;
++	};
++};
++
++/*
++ * SPI-NAND (128 MB).  Partition table -- EXACTLY the stock /proc/mtd
++ * offsets/sizes (mtd0..mtd11), so that:
++ *   mtd9 = RootfsB_Data @ 0x29000cc  (U-Boot root=/dev/mtdblock9)
++ *   mtd7 = KernelB @ 0x2400000
++ * All read-only from Linux except flagA/flagB (remote fallback to slot A
++ * writes those two partitions) and rootfs_data.  Overlaps (mtd4/5/6,
++ * mtd8/9/10, rootfs_data/RootfsB) are intentional and follow the stock
++ * layout.  mtd12+ (UBI gluebi volumes) are not defined.
++ */
++&spi0 {
++	flash@0 {
++		reg = <0>;
++		compatible = "spi-nand";
++		spi-max-frequency = <50000000>;
++		spi-tx-bus-width = <1>;
++		spi-rx-bus-width = <2>;
++
++		partitions {
++			compatible = "fixed-partitions";
++			#address-cells = <1>;
++			#size-cells = <1>;
++
++			partition@0 {
++				label = "boot";
++				reg = <0x0000000 0x0200000>;
++				read-only;
++			};
++			/* flagA/flagB 必须可写：OpenWrt 里远程回退 A 槽要写这两个分区 */
++			partition@200000 {
++				label = "flagA";
++				reg = <0x0200000 0x0080000>;
++			};
++			partition@280000 {
++				label = "flagB";
++				reg = <0x0280000 0x0080000>;
++			};
++			partition@300000 {
++				label = "KernelA";
++				reg = <0x0300000 0x0500000>;
++				read-only;
++			};
++			partition@800000 {
++				label = "RootfsA_Header";
++				reg = <0x0800000 0x00000cc>;
++				read-only;
++			};
++			partition@8000cc {
++				label = "RootfsA_Data";
++				reg = <0x08000cc 0x1bfff34>;
++				read-only;
++			};
++			rootfsA {
++				label = "RootfsA";
++				reg = <0x0800000 0x1c00000>;
++				read-only;
++			};
++			partition@2400000 {
++				label = "KernelB";
++				reg = <0x2400000 0x0500000>;
++				read-only;
++			};
++			partition@2900000 {
++				label = "RootfsB_Header";
++				reg = <0x2900000 0x00000cc>;
++				read-only;
++			};
++			partition@29000cc {
++				label = "RootfsB_Data";
++				reg = <0x29000cc 0x1bfff34>;
++				read-only;
++			};
++			rootfsB {
++				label = "RootfsB";
++				reg = <0x2900000 0x1c00000>;
++				read-only;
++			};
++			/*
++			 * M2/M3: persistent JFFS2 overlay, carved from the unused
++			 * tail of RootfsB (0x3000000..0x4500000).  fstools
++			 * mount_root finds this MTD by name "rootfs_data";
++			 * CONFIG_JFFS2_FS=y is required.  The packed rootfs must
++			 * stay below 0x3000000 (packer enforces it).
++			 */
++			partition@3000000 {
++				label = "rootfs_data";
++				reg = <0x3000000 0x1500000>;
++			};
++			partition@4500000 {
++				label = "config";
++				reg = <0x4500000 0x2b00000>;
++				read-only;
++			};
++		};
++	};
++};
+diff -ruN src/openwrt-pristine/target/linux/airoha/en7523/base-files/etc/board.d/02_network openwrt/target/linux/airoha/en7523/base-files/etc/board.d/02_network
+--- src/openwrt-pristine/target/linux/airoha/en7523/base-files/etc/board.d/02_network	2026-12-30 19:38:52.000000000 +0800
++++ openwrt/target/linux/airoha/en7523/base-files/etc/board.d/02_network	2026-12-30 21:55:23.483130887 +0800
+@@ -38,6 +38,11 @@
+   genexis,zephyr)
+     ucidef_set_interface_lan "lan1 lan2 lan3"
+     ;;
++  leishen,sr3101fa)
++    # Leishen X3: 4x GbE on the internal MT7530 switch (PHY 9..12), no
++    # dedicated WAN port -- LAN4 is the uplink and stays in br-lan.
++    ucidef_set_interface_lan "lan1 lan2 lan3 lan4"
++    ;;
+   mikrotik,e50ug)
+     ucidef_set_interfaces_lan_wan "lan2 lan3 lan4 lan5" "wan"
+     ;;
+diff -ruN src/openwrt-pristine/target/linux/airoha/en7523/base-files/etc/config/wireless openwrt/target/linux/airoha/en7523/base-files/etc/config/wireless
+--- src/openwrt-pristine/target/linux/airoha/en7523/base-files/etc/config/wireless	1970-01-01 08:00:00.000000000 +0800
++++ openwrt/target/linux/airoha/en7523/base-files/etc/config/wireless	2026-12-30 21:55:38.963178745 +0800
+@@ -0,0 +1,40 @@
++
++config wifi-device 'radio0'
++	option type 'mac80211'
++	option path '1fa91000.pcie/pci0000:00/0000:00:00.0/0000:01:00.0'
++	option band '2g'
++	option channel '9'
++	option htmode 'HE40'
++	option noscan '1'
++	option country 'CN'
++	option disabled '0'
++
++config wifi-iface 'default_radio0'
++	option device 'radio0'
++	option network 'lan'
++	option mode 'ap'
++	option ssid 'X3'
++	option encryption 'psk2'
++	option disabled '0'
++	option key 'change-me-wifi'
++	option macaddr 'f0:11:22:33:44:60'
++
++config wifi-device 'radio1'
++	option type 'mac80211'
++	option path '1fa91000.pcie/pci0000:00/0000:00:00.0/0000:01:00.0+1'
++	option band '5g'
++	option channel '153'
++	option htmode 'HE80'
++	option country 'CN'
++	option disabled '0'
++
++config wifi-iface 'default_radio1'
++	option device 'radio1'
++	option network 'lan'
++	option mode 'ap'
++	option ssid 'X3_5G'
++	option encryption 'psk2'
++	option disabled '0'
++	option key 'change-me-wifi'
++	option macaddr 'f0:11:22:33:44:68'
++
+diff -ruN src/openwrt-pristine/target/linux/airoha/en7523/base-files/etc/dropbear/authorized_keys openwrt/target/linux/airoha/en7523/base-files/etc/dropbear/authorized_keys
+--- src/openwrt-pristine/target/linux/airoha/en7523/base-files/etc/dropbear/authorized_keys	1970-01-01 08:00:00.000000000 +0800
++++ openwrt/target/linux/airoha/en7523/base-files/etc/dropbear/authorized_keys	2026-12-30 21:55:38.964565769 +0800
+@@ -0,0 +1 @@
++ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAA<REDACTED> <your-key-comment> <host>@nas
+diff -ruN src/openwrt-pristine/target/linux/airoha/en7523/base-files/etc/hotplug.d/net/30-x3-flowtable openwrt/target/linux/airoha/en7523/base-files/etc/hotplug.d/net/30-x3-flowtable
+--- src/openwrt-pristine/target/linux/airoha/en7523/base-files/etc/hotplug.d/net/30-x3-flowtable	1970-01-01 08:00:00.000000000 +0800
++++ openwrt/target/linux/airoha/en7523/base-files/etc/hotplug.d/net/30-x3-flowtable	2026-12-30 21:55:38.966013356 +0800
+@@ -0,0 +1,7 @@
++#!/bin/sh
++# M2: fw4 builds the hw-offload flowtable from bridge lower devices at load time.
++# The AP netdevs join br-lan later, so re-resolve the flowtable once a wireless AP appears.
++[ "$ACTION" = add ] || exit 0
++case "$INTERFACE" in phy*-ap*) ;; *) exit 0 ;; esac
++( sleep 15; /etc/init.d/firewall reload ) >/dev/null 2>&1 &
++exit 0
+diff -ruN src/openwrt-pristine/target/linux/airoha/en7523/base-files/etc/uci-defaults/90-x3-wed openwrt/target/linux/airoha/en7523/base-files/etc/uci-defaults/90-x3-wed
+--- src/openwrt-pristine/target/linux/airoha/en7523/base-files/etc/uci-defaults/90-x3-wed	1970-01-01 08:00:00.000000000 +0800
++++ openwrt/target/linux/airoha/en7523/base-files/etc/uci-defaults/90-x3-wed	2026-12-30 21:55:38.968354323 +0800
+@@ -0,0 +1,8 @@
++#!/bin/sh
++# Leishen X3 (M3): the NPU WiFi RX offload needs the MT7916 attached to WED
++# (wed_enable=0 with the NPU running leaves the APs deaf).  /etc/modules.conf
++# is kept across sysupgrade / persisted overlay, so fix older configs here.
++grep -q "^options mt7915e" /etc/modules.conf 2>/dev/null &&
++	sed -i "s/^options mt7915e .*/options mt7915e wed_enable=1/" /etc/modules.conf ||
++	echo "options mt7915e wed_enable=1" >> /etc/modules.conf
++exit 0
+diff -ruN src/openwrt-pristine/target/linux/airoha/en7523/base-files/etc/uci-defaults/99_x3_setup openwrt/target/linux/airoha/en7523/base-files/etc/uci-defaults/99_x3_setup
+--- src/openwrt-pristine/target/linux/airoha/en7523/base-files/etc/uci-defaults/99_x3_setup	1970-01-01 08:00:00.000000000 +0800
++++ openwrt/target/linux/airoha/en7523/base-files/etc/uci-defaults/99_x3_setup	2026-12-30 21:55:38.971058325 +0800
+@@ -0,0 +1,50 @@
++#!/bin/sh
++# Leishen X3 first-boot setup (OpenWrt M3 / sirherobrine23 airoha fork):
++#   LAN 192.168.1.13/24 (avoid gateway 192.168.1.1), gw/dns 192.168.1.1, DHCP off on LAN,
++#   hostname x3, root password = stock X3 root password (f1ber@dm!n334450, md5-crypt),
++#   hardware flow offloading (PPE) enabled, LuCI admin account (change-me-wifi).
++[ -f /etc/config/network ] && {
++	uci set network.lan.ipaddr='192.168.1.13'
++	uci set network.lan.netmask='255.255.255.0'
++	uci set network.lan.gateway='192.168.1.1'
++	uci set network.lan.dns='192.168.1.1'
++	uci set network.lan.proto='static'
++	uci commit network
++}
++[ -f /etc/config/dhcp ] && {
++	uci set dhcp.lan.ignore='1'
++	uci commit dhcp
++}
++[ -f /etc/config/system ] && {
++	uci set system.@system[0].hostname='x3'
++	uci commit system
++}
++# M3: wired PPE hardware offload + software flow offload (nf_flow_table / nft flowtable).
++# The AP netdevs join br-lan later; /etc/hotplug.d/net/30-x3-flowtable reloads fw4
++# once a phy*-ap* interface appears so the hw flowtable is re-resolved with them.
++[ -f /etc/config/firewall ] && {
++	uci set firewall.@defaults[0].flow_offloading='1'
++	uci set firewall.@defaults[0].flow_offloading_hw='1'
++	uci commit firewall
++}
++# Web 管理后台（LuCI）另建 admin 账号（OpenWrt LuCI admin 口令 change-me-wifi，与原厂 Web/telnet 口令不同；原厂 root 口令另见下方 HASH）；
++# 通过 rpcd login 配置实现（md5-crypt；不依赖 /etc/passwd）；用户若在 LuCI 改 root 口令不影响 admin。
++if [ -f /etc/config/rpcd ] && ! grep -q "username 'admin'" /etc/config/rpcd 2>/dev/null; then
++	cat >> /etc/config/rpcd <<'EOF2'
++
++config login
++	option username 'admin'
++	option password '$1$x3admin$0eZtEkenXfACKQVtXWgfq1'
++	list read '*'
++	list write '*'
++EOF2
++fi
++HASH='$1$x3salt$TPw89o9hG3WUDpaSGla/50'
++if [ -f /etc/shadow ]; then
++	sed -i "s|^root:[^:]*:|root:$HASH:|" /etc/shadow
++else
++	echo "root:$HASH:0:0:99999:7:::" > /etc/shadow
++fi
++chmod 600 /etc/shadow 2>/dev/null
++chmod 600 /etc/dropbear/authorized_keys 2>/dev/null
++exit 0
+diff -ruN src/openwrt-pristine/target/linux/airoha/en7523/base-files/lib/upgrade/platform.sh openwrt/target/linux/airoha/en7523/base-files/lib/upgrade/platform.sh
+--- src/openwrt-pristine/target/linux/airoha/en7523/base-files/lib/upgrade/platform.sh	2026-12-30 19:38:52.000000000 +0800
++++ openwrt/target/linux/airoha/en7523/base-files/lib/upgrade/platform.sh	2026-12-30 23:37:42.766154151 +0800
+@@ -100,6 +100,14 @@
+   mikrotik,e62iugs-2axd5axt)
+     platform_do_upgrade_mikrotik_nand "$1"
+     ;;
++  leishen,sr3101fa)
++    # X3 uses the vendor A/B raw-squashfs layout (gdm1/root=/dev/mtdblock9)
++    # and is flashed with x3-owrt/tools/x3_flash.py from the stock system or
++    # the OpenWrt-M1/M2 slot-B image; the fork's FIT/UBI sysupgrade format
++    # does not match the X3 boot chain.  Refuse instead of writing garbage.
++    echo "Leishen X3: sysupgrade is not supported; flash slot B with x3_flash.py" >&2
++    return 1
++    ;;
+   *)
+     nand_do_upgrade "$1"
+     ;;
+@@ -134,6 +142,12 @@
+     platform_check_image_mikrotik_nand "$1"
+     return $?
+     ;;
++  leishen,sr3101fa)
++    # Return 74 ("broken", not forceable): sysupgrade/LuCI must not offer
++    # --force for the X3 fork image (the FIT payload is not an X3 A/B image).
++    echo "Leishen X3: sysupgrade is not supported; flash slot B with x3_flash.py" >&2
++    return 74
++    ;;
+   esac
+ 
+   return 0
+diff -ruN src/openwrt-pristine/target/linux/airoha/en7523/config-6.18 openwrt/target/linux/airoha/en7523/config-6.18
+--- src/openwrt-pristine/target/linux/airoha/en7523/config-6.18	2026-12-30 19:38:52.000000000 +0800
++++ openwrt/target/linux/airoha/en7523/config-6.18	2026-12-31 00:16:50.079682760 +0800
+@@ -217,7 +217,16 @@
+ CONFIG_PERF_USE_VMALLOC=y
+ CONFIG_PER_VMA_LOCK=y
+ CONFIG_PGTABLE_LEVELS=2
+-CONFIG_PHYS_OFFSET=0x80200000
++# Leishen X3: kernel _text must land at 0x80088000 (FIT load/entry), so
++# PHYS_OFFSET = 0x80000000 + TEXT_OFFSET 0x88000.
++# NOTE (M3 P0-2): the fork builds with CONFIG_KERNEL_GIT_CLONE_URI, and in
++# that mode include/kernel-defaults.mk:32-35 does NOT call Kernel/Patch, so
++# target/linux/airoha/patches-6.18 is not applied at all; the kernel tree is
++# the source of truth.  The TEXT_OFFSET hunk lives in the local kernel git
++# commit 90c10c1bc (src/kernel-git, branch airoha_all); the equivalent
++# patches-6.18/100-ARM-airoha-set-TEXT_OFFSET-0x88000.patch is kept only as
++# documentation for a tarball (non-git) kernel build.
++CONFIG_PHYS_OFFSET=0x80000000
+ # CONFIG_PHY_AIROHA_AN7583_PCIE is not set
+ # CONFIG_PHY_AIROHA_AN7583_USB is not set
+ CONFIG_PHY_AIROHA_PCIE=y
+@@ -280,3 +289,11 @@
+ CONFIG_XZ_DEC_BCJ=y
+ CONFIG_ZBOOT_ROM_BSS=0
+ CONFIG_ZBOOT_ROM_TEXT=0
++#
++# Leishen X3 / M3: persistent JFFS2 overlay on the "rootfs_data" MTD
++# partition (fixed up by fstools mount_root), block devices for the raw
++# squashfs root (/dev/mtdblock9) and the overlay.
++#
++CONFIG_JFFS2_FS=y
++CONFIG_JFFS2_FS_DEBUG=0
++CONFIG_MTD_BLOCK=y
+diff -ruN src/openwrt-pristine/target/linux/airoha/en7523/target.mk openwrt/target/linux/airoha/en7523/target.mk
+--- src/openwrt-pristine/target/linux/airoha/en7523/target.mk	2026-12-30 19:38:52.000000000 +0800
++++ openwrt/target/linux/airoha/en7523/target.mk	2026-12-30 21:54:22.328251608 +0800
+@@ -5,8 +5,10 @@
+ KERNELNAME:=Image dtbs vmlinuz
+ FEATURES+=source-only pwm minor
+ 
+-DEFAULT_PACKAGES += \
+-	airoha-en7523-npu-firmware
++# Leishen X3: the OpenNPU KITE firmware is supplied by the prebuilt package
++# airoha-en7523-kite-npu-firmware-prebuilt (selected in DEVICE_PACKAGES);
++# do not pull the generic NOWIFI firmware / the fork's source-built opennpu
++# package here.
+ 
+ define Target/Description
+   Build firmware images for Airoha en7523 ARM based boards.
+diff -ruN src/openwrt-pristine/target/linux/airoha/image/Makefile openwrt/target/linux/airoha/image/Makefile
+--- src/openwrt-pristine/target/linux/airoha/image/Makefile	2026-12-30 19:38:52.000000000 +0800
++++ openwrt/target/linux/airoha/image/Makefile	2026-12-30 21:54:22.324108499 +0800
+@@ -6,7 +6,9 @@
+ loadaddr-$(CONFIG_TARGET_airoha_an7581) := 0x80200000
+ loadaddr-$(CONFIG_TARGET_airoha_an7583) := 0x80200000
+ loadaddr-$(CONFIG_TARGET_airoha_an7552) := 0x80208000
+-loadaddr-$(CONFIG_TARGET_airoha_en7523) := 0x80208000
++# Leishen X3: ATF + EcoNet tcboot loads the FIT kernel at 0x80088000.
++# Kernel _text physical = CONFIG_PHYS_OFFSET(0x80000000) + TEXT_OFFSET(0x88000).
++loadaddr-$(CONFIG_TARGET_airoha_en7523) := 0x80088000
+ loadaddr-$(CONFIG_TARGET_airoha_en751221) := 0x80020000
+ loadaddr-$(CONFIG_TARGET_airoha_en751627) := 0x80020000
+ loadaddr-$(CONFIG_TARGET_airoha_en7528) := 0x80020000
+diff -ruN src/openwrt-pristine/target/linux/airoha/image/en7523.mk openwrt/target/linux/airoha/image/en7523.mk
+--- src/openwrt-pristine/target/linux/airoha/image/en7523.mk	2026-12-30 19:38:52.000000000 +0800
++++ openwrt/target/linux/airoha/image/en7523.mk	2026-12-30 21:54:34.455800074 +0800
+@@ -109,6 +109,19 @@
+ endef
+ TARGET_DEVICES += genexis_zephyr
+ 
++define Device/leishen_sr3101fa
++  $(Device/FitImage)
++  DEVICE_VENDOR := Leishen
++  DEVICE_MODEL := X3 (SR3101FA)
++  DEVICE_DTS := en7523-sr3101fa
++  SUPPORTED_DEVICES += leishen,sr3101fa
++  DEVICE_PACKAGES += hostapd-mbedtls wpa-supplicant-mbedtls \
++                     kmod-mt7915e kmod-mt7916-firmware \
++                     airoha-en7523-kite-npu-firmware-prebuilt \
++                     iperf3 kmod-nft-offload
++endef
++TARGET_DEVICES += leishen_sr3101fa
++
+ define Device/mikrotik_e50ug
+   $(Device/RouterBoot)
+   DEVICE_MODEL := E50UG (hEX refresh)
+diff -ruN src/openwrt-pristine/target/linux/airoha/patches-6.18/100-ARM-airoha-set-TEXT_OFFSET-0x88000.patch openwrt/target/linux/airoha/patches-6.18/100-ARM-airoha-set-TEXT_OFFSET-0x88000.patch
+--- src/openwrt-pristine/target/linux/airoha/patches-6.18/100-ARM-airoha-set-TEXT_OFFSET-0x88000.patch	1970-01-01 08:00:00.000000000 +0800
++++ openwrt/target/linux/airoha/patches-6.18/100-ARM-airoha-set-TEXT_OFFSET-0x88000.patch	2026-12-31 00:16:50.081273197 +0800
+@@ -0,0 +1,42 @@
++From: m3-port <m3-port@local>
++Subject: [PATCH] ARM: airoha: set TEXT_OFFSET to 0x88000 for the X3 boot layout
++
++NOTE (M3, read first): the fork uses CONFIG_KERNEL_GIT_CLONE_URI, and in
++that mode include/kernel-defaults.mk:32-35 does NOT call $(Kernel/Patch):
++target/linux/airoha/patches-6.18/* is not applied to the git kernel at all
++(the airoha_all kernel tree already contains the changes of the other
++patches).  The hunk below is therefore committed directly to the local
++kernel repository (src/kernel-git, branch airoha_all, commit 90c10c1bc,
++"ARM: airoha: set TEXT_OFFSET to 0x88000 for the Leishen X3 boot layout")
++and the actual build takes it from there.  This file is kept as the
++equivalent documentation / for a non-git (tarball) kernel build.
++
++Leishen X3 (EN7523, FiberHome SR3101FA): the vendor ATF + EcoNet tcboot
++loads the FIT kernel image at 0x80088000 (FIT load/entry = 0x80088000,
++see target/linux/airoha/image/Makefile).  The default ARM32 TEXT_OFFSET
++0x00008000 would link _text at 0xc0008000, so head.S computes
++PHYS_OFFSET = runtime(_text) - TEXT_OFFSET = 0x90080000... which is not
++2 MiB aligned and dead-loops in phys2virt.S before any console output.
++
++Set TEXT_OFFSET = 0x00088000 for ARCH_AIROHA and CONFIG_PHYS_OFFSET =
++0x80000000 (target/linux/airoha/en7523/config-6.18):
++  _text physical = 0x80000000 + 0x88000 = 0x80088000  (== FIT loadaddr)
++  _text virtual  = 0xc0000000 + 0x88000 = 0xc0088000
++  PHYS_OFFSET    = 0x80000000 (2 MiB aligned, accepted by head.S)
++
++Same layout as the validated M1/M2 X3 tree (patch 100 there); the fork's
++generic fork boards keep their 0x80208000 layout because this only
++changes ARCH_AIROHA textofs and X3 is the only built device here.
++(Other EN7523 boards in this tree would need loadaddr/usable-memory-range
++updated as well if built.)
++
++--- a/arch/arm/Makefile
+++++ b/arch/arm/Makefile
++@@ -169,6 +169,7 @@
++ textofs-$(CONFIG_ARCH_QCOM_RESERVE_SMEM) := 0x00208000
++ textofs-$(CONFIG_ARCH_MESON) := 0x00208000
++ textofs-$(CONFIG_ARCH_AXXIA) := 0x00308000
+++textofs-$(CONFIG_ARCH_AIROHA) := 0x00088000
++ 
++ # Machine directory name.  This list is sorted alphanumerically
++ # by CONFIG_* macro name.
+diff -ruN src/openwrt-pristine/package/firmware/airoha-en7523-kite-npu-firmware-prebuilt/Makefile openwrt/package/firmware/airoha-en7523-kite-npu-firmware-prebuilt/Makefile
+--- src/openwrt-pristine/package/firmware/airoha-en7523-kite-npu-firmware-prebuilt/Makefile	1970-01-01 08:00:00.000000000 +0800
++++ openwrt/package/firmware/airoha-en7523-kite-npu-firmware-prebuilt/Makefile	2026-12-30 21:54:42.596387739 +0800
+@@ -0,0 +1,53 @@
++# SPDX-License-Identifier: GPL-2.0-only
++#
++# OpenNPU v8.0.0 KITE firmware for the EN7523 NPU, installed prebuilt.
++#
++# The fork builds these from source with a custom bare-metal riscv32 GCC
++# toolchain (package/firmware/opennpu + toolchain/package-toolchain, which
++# needs the airoha/gcc and airoha/binutils git trees).  For the X3 port the
++# exact same binaries are taken from the EX530v release v2026.11.24c
++# (openwrt-airoha-en7523-tplink_ex530v-v1-squashfs-sysupgrade.bin):
++#
++#   firmware/en7523_kite_npu_rv32.bin  37080 B  sha256 9f1dc9cb...
++#   firmware/en7523_kite_npu_data.bin    104 B  sha256 5f60d8c4...
++#
++# strings on the rv32 image reports:
++#   "OpenNPU v8.0.0_KITE_7d2e33b7795106561066906ac3e299ab6791ff1b"
++# which is exactly the PKG_SOURCE_VERSION pinned by
++# package/firmware/opennpu/Makefile (OpenNPU commit 7d2e33b7, 2026-11-15),
++# and the release was built from the same EN7523 KITE preset.
++
++include $(TOPDIR)/rules.mk
++
++PKG_NAME:=airoha-en7523-kite-npu-firmware-prebuilt
++PKG_VERSION:=8.0.0
++PKG_RELEASE:=1
++PKG_LICENSE:=GPL-2.0-only
++
++include $(INCLUDE_DIR)/package.mk
++
++define Package/airoha-en7523-kite-npu-firmware-prebuilt
++  SECTION:=firmware
++  CATEGORY:=Firmware
++  SUBMENU:=Airoha NPU Firmware
++  TITLE:=OpenNPU v8.0.0 KITE NPU firmware for EN7523 (prebuilt)
++  DEPENDS:=@TARGET_airoha_en7523
++  PKGARCH:=all
++endef
++
++define Package/airoha-en7523-kite-npu-firmware-prebuilt/description
++Prebuilt OpenNPU v8.0.0 KITE NPU firmware (rv32 + data) for the EN7523,
++used by the airoha_npu driver and the MT7916 Wi-Fi RX offload (WED/NPU).
++Same OpenNPU commit (7d2e33b7) as the fork's opennpu package.
++endef
++
++define Build/Compile
++endef
++
++define Package/airoha-en7523-kite-npu-firmware-prebuilt/install
++	$(INSTALL_DIR) $(1)/lib/firmware/airoha
++	$(INSTALL_DATA) ./files/en7523_kite_npu_rv32.bin $(1)/lib/firmware/airoha/en7523_kite_npu_rv32.bin
++	$(INSTALL_DATA) ./files/en7523_kite_npu_data.bin $(1)/lib/firmware/airoha/en7523_kite_npu_data.bin
++endef
++
++$(eval $(call BuildPackage,airoha-en7523-kite-npu-firmware-prebuilt))
+Binary files src/openwrt-pristine/package/firmware/airoha-en7523-kite-npu-firmware-prebuilt/files/en7523_kite_npu_data.bin and openwrt/package/firmware/airoha-en7523-kite-npu-firmware-prebuilt/files/en7523_kite_npu_data.bin differ
+Binary files src/openwrt-pristine/package/firmware/airoha-en7523-kite-npu-firmware-prebuilt/files/en7523_kite_npu_rv32.bin and openwrt/package/firmware/airoha-en7523-kite-npu-firmware-prebuilt/files/en7523_kite_npu_rv32.bin differ
+diff -ruN src/openwrt-pristine/package/boot/arm-trusted-firmware-airoha/Makefile openwrt/package/boot/arm-trusted-firmware-airoha/Makefile
+--- src/openwrt-pristine/package/boot/arm-trusted-firmware-airoha/Makefile	2026-12-30 19:38:52.000000000 +0800
++++ openwrt/package/boot/arm-trusted-firmware-airoha/Makefile	2026-12-31 00:13:50.517479675 +0800
+@@ -56,7 +56,10 @@
+   NAME:=Airoha EN7523 BL1
+   BUILD_SUBTARGET:=en7523
+   SOC:=EN7523
+-  DEFAULT:=y
++  # DEFAULT:=y  -- disabled for the M3 X3 build (see m3_port_notes.md):
++  # X3 keeps the vendor ATF/tcboot on flash and is flashed via x3_flash.py;
++  # these packages only write STAGING_DIR_IMAGE and their host build pulls
++  # a slow git.kernel.org dtc submodule.  Re-enable for other EN7523 boards.
+ endef
+ 
+ define Trusted-Firmware-A/bl2/Default
+@@ -87,7 +90,10 @@
+   NAME:=Airoha EN7523 BL21/BL2
+   BUILD_SUBTARGET:=en7523
+   SOC:=EN7523
+-  DEFAULT:=y
++  # DEFAULT:=y  -- disabled for the M3 X3 build (see m3_port_notes.md):
++  # X3 keeps the vendor ATF/tcboot on flash and is flashed via x3_flash.py;
++  # these packages only write STAGING_DIR_IMAGE and their host build pulls
++  # a slow git.kernel.org dtc submodule.  Re-enable for other EN7523 boards.
+ endef
+ 
+ define Trusted-Firmware-A/bl31/Default
+@@ -118,7 +124,10 @@
+   NAME:=Airoha EN7523 BL31
+   BUILD_SUBTARGET:=en7523
+   SOC:=EN7523
+-  DEFAULT:=y
++  # DEFAULT:=y  -- disabled for the M3 X3 build (see m3_port_notes.md):
++  # X3 keeps the vendor ATF/tcboot on flash and is flashed via x3_flash.py;
++  # these packages only write STAGING_DIR_IMAGE and their host build pulls
++  # a slow git.kernel.org dtc submodule.  Re-enable for other EN7523 boards.
+ endef
+ 
+ TFA_TARGETS:= \
+diff -ruN src/openwrt-pristine/package/base-files/.m3-port openwrt/package/base-files/.m3-port
+--- src/openwrt-pristine/package/base-files/.m3-port	1970-01-01 08:00:00.000000000 +0800
++++ openwrt/package/base-files/.m3-port	2026-12-31 00:00:57.176523733 +0800
+@@ -0,0 +1 @@
++M3 X3 fork build marker: this git repo exists only to give scripts/getver.sh (REVISION) and rules.mk commitcount (base-files PKG_RELEASE=1~ae8dff00) a valid git revision; the actual source tree is the sirherobrine23/openwrt airoha tarball (commit ae8dff00c5) plus the M3 X3 port changes listed in m3-work/patches/.
+diff -ruN src/openwrt-pristine/files/etc/modules.conf openwrt/files/etc/modules.conf
+--- src/openwrt-pristine/files/etc/modules.conf	1970-01-01 08:00:00.000000000 +0800
++++ openwrt/files/etc/modules.conf	2026-12-31 00:13:32.868989184 +0800
+@@ -0,0 +1,6 @@
++# Leishen X3 (M3): MT7916 TX through the EN7523 WED; required by the NPU WiFi RX
++# offload (with wed_enable=0 the NPU-running APs are deaf, see EX530v notes).
++# Shipped via the top-level files/ overlay ($(TOPDIR)/files) so it replaces
++# ubox's /etc/modules.conf after package install (apk would otherwise refuse
++# the base-files/ubox file conflict).  90-x3-wed re-applies it on old overlays.
++options mt7915e wed_enable=1
+--- src/openwrt-pristine/feeds.conf	1970-01-01 08:00:00.000000000 +0800
++++ openwrt/feeds.conf	2026-12-30 21:55:47.297110965 +0800
+@@ -0,0 +1,2 @@
++src-link luci /tmp/x3-ref/luci-src
++src-link packages /tmp/x3-ref/packages-src
+--- src/openwrt-pristine/version	1970-01-01 08:00:00.000000000 +0800
++++ openwrt/version	2026-12-31 00:00:57.176523733 +0800
+@@ -0,0 +1 @@
++ae8dff00

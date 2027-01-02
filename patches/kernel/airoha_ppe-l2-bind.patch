@@ -1,0 +1,64 @@
+--- a/drivers/net/ethernet/airoha/airoha_ppe.c
++++ b/drivers/net/ethernet/airoha/airoha_ppe.c
+@@ -2814,7 +2814,16 @@
+ 	f->type = FLOW_TYPE_L2_SUBFLOW;
+ 	f->hash = sw_idx;
+ 
+-	hwe.ib1 = (hwe.ib1 & mask) | (e->data.ib1 & ~mask);
++	if (e->type == FLOW_TYPE_L2) {
++		/* Bind the prepared L2 bridge entry as-is: the hardware-learned
++		 * slot can carry an unrelated packet type (e.g. IPv4 5T) and
++		 * zero/foreign key fields which must not leak into the bridge
++		 * entry, otherwise the hardware never matches it.
++		 */
++		memcpy(&hwe, &e->data, sizeof(hwe));
++	} else {
++		hwe.ib1 = (hwe.ib1 & mask) | (e->data.ib1 & ~mask);
++	}
+ 
+ 	type = FIELD_GET(AIROHA_FOE_IB1_BIND_PACKET_TYPE, hwe.ib1);
+ 	if (type >= PPE_PKT_TYPE_IPV6_ROUTE_3T) {
+@@ -2845,6 +2854,7 @@
+ 		hwe.bridge.data = e->data.bridge.data;
+ 	else
+ 		hwe.ipv4.data = e->data.bridge.data;
++	pr_info_ratelimited("x3l2dbg: subflow commit sw=%u\n", sw_idx);
+ 	airoha_ppe_foe_commit_entry(ppe, &hwe, sw_idx, rx_wlan);
+ 
+ 	return 0;
+@@ -3512,7 +3522,22 @@
+ 			}
+ 		}
+ 
+-		if (e || !airoha_is(ppe->eth, 7552))
++		if (e)
++			goto unlock;
++		if (airoha_is(ppe->eth, 7523)) {
++			/* EN7523: bind L2 bridge flows from the first frame the CPU
++			 * handles (FOE_UNHIT / HIT_UNBIND); the legacy hash path below
++			 * only exists for the 7552 FoE-v1 layout.
++			 */
++			airoha_ppe_foe_set_bridge_addrs(&br, eth_hdr(skb));
++			e = rhashtable_lookup_fast(&ppe->l2_flows, &br,
++						   airoha_l2_flow_table_params);
++			pr_info_ratelimited("x3l2dbg: l2 lookup hit=%d\n", !!e);
++			if (e && !airoha_ppe_vlan_prepare(ppe, e, skb, gem, &e->data))
++				airoha_ppe_foe_commit_subflow_entry(ppe, e, sw_idx, rx_wlan);
++			goto unlock;
++		}
++		if (!airoha_is(ppe->eth, 7552))
+ 			goto unlock;
+ 	}
+ 
+@@ -4445,8 +4470,10 @@
+ 	u32 sw_idx;
+ 	u16 now, diff;
+ 
+-	if (airoha_ppe_hw_to_sw_idx(ppe, hash, &sw_idx))
++	if (airoha_ppe_hw_to_sw_idx(ppe, hash, &sw_idx)) {
++		pr_info_ratelimited("x3l2dbg: check_skb bad hash=%#x\n", hash);
+ 		return;
++	}
+ 
+ 	now = (u16)jiffies;
+ 	diff = now - ppe->foe_check_time[sw_idx];
